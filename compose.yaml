@@ -1,0 +1,43 @@
+name: k2cmdb
+x-runtime: &runtime
+  # false: обычная работа, true: диагностика. Basic: метаданные, Verbose: расширенные метаданные на 15 мин.
+  DebugLogging__Enabled: ${DEBUG_ENABLED:-false}
+  DebugLogging__Level: ${DEBUG_LEVEL:-Basic}
+  # true только при наличии внешнего сборщика. Без подтверждения Production не стартует.
+  Logging__CollectorEnabled: ${COLLECTOR_ENABLED:-false}
+services:
+  k2:
+    build: .
+    env_file:
+      - path: .auth.env
+        required: false
+    environment:
+      <<: *runtime
+      CMDB__Url: ${CMDB_URL:?Set CMDB_URL}
+      CMDB__AdminUser: ${K2_CMDB_ADMIN_USER:-}
+      CMDB__AdminPassword: ${K2_CMDB_ADMIN_PASSWORD:-}
+      Auth__StateDir: /app/state
+      # false: активный режим; true: аварийный локальный вход, переключение провайдера заблокировано.
+      Auth__ForceLocal: ${K2_FORCE_LOCAL:-false}
+      HR__Url: ${HR_URL:?Set HR_URL}
+      HR__ExpectedCompanies: ${HR_COMPANIES:?Set HR_COMPANIES}
+      PublicOrigin: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN}
+      # false: без расписания, true: запуск раз в час с отдельной учётной записью.
+      Worker__Enabled: ${WORKER_ENABLED:-false}
+      Worker__BusinessClasses: ${WORKER_BUSINESS_CLASSES:-K2TestBusinessObject}
+      Worker__ResponsibilityDomains: ${WORKER_RESPONSIBILITY_DOMAINS:-K2Responsible}
+      CMDB__WorkerUser: ${WORKER_USER:-}
+      CMDB__WorkerPassword: ${WORKER_PASSWORD:-}
+      Access__Operators: ${OPERATORS:-}
+    ports: ["127.0.0.1:5100:8080"]
+    volumes: ["auth-state:/app/state"]
+  mock:
+    profiles: ["test"]
+    build:
+      context: .
+      args: { PROJECT: Mock }
+    environment:
+      <<: *runtime
+    ports: ["127.0.0.1:5101:8080"]
+volumes:
+  auth-state:

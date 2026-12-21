@@ -1,0 +1,33 @@
+**/bin/
+**/obj/
+.env
+.auth.env
+dist/
+node_modules/
+*.local.json
+*.tmp
+src/K2/state/
+.idea/
+.codex/
+.agents/
+/AGENTS.md
+.env.*
+!.env.example
+secrets/
+*.log
+*.pfx
+*.key
+*.pem
+bootstrap-admin-password.txt
+test-results/
+playwright-report/
+
+# Local HR contracts and analysis notes
+/contracts/
+/Open API*.txt
+/o.txt
+/q.txt
+/CMDBUILD_REST_API_INTEGRATION.md
+/DEPLOYMENT_LOCAL_REGISTRY.md
+/REVERSE_DOMAIN_MODEL.md
+/TZ_HR_TO_CMDBUILD_SYNC.md

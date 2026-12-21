@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Кадровая интеграция</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="console.css">
+<header><strong id="heading">Кадровая выгрузка</strong><select id="type" aria-label="Тип объекта"></select><span id="context"></span></header>
+<div id="status" role="status">Подключение к CMDBuild…</div>
+<main>
+<section id="browse">
+  <form id="search" role="search"><input type="search" placeholder="Название или код" aria-label="Поиск" id="term" maxlength="512" autocomplete="off" disabled><button disabled>Найти</button></form>
+  <div id="count" role="status"></div>
+  <div id="results"></div>
+</section>
+<section id="detail" aria-label="Сравнение полей"></section>
+<aside id="menu" hidden></aside>
+</main>
+<script type="module" src="app.js"></script>
+</html>

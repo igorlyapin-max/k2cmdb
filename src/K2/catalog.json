@@ -1,0 +1,266 @@
+{
+  "LegalEntity": {
+    "label": "Юридическое лицо",
+    "fields": {
+      "LegalName": {
+        "label": "Полное наименование",
+        "type": "string",
+        "target": "LegalName"
+      },
+      "ShortName": {
+        "label": "Краткое наименование",
+        "type": "string",
+        "target": "ShortName"
+      },
+      "Status": {
+        "label": "Статус",
+        "type": "string",
+        "target": "LegalEntityStatus"
+      },
+      "Okpo": {
+        "label": "ОКПО",
+        "type": "string",
+        "target": "Okpo"
+      },
+      "Ogrn": {
+        "label": "ОГРН",
+        "type": "string",
+        "target": "Ogrn"
+      },
+      "Inn": {
+        "label": "ИНН",
+        "type": "string",
+        "target": "Inn"
+      },
+      "Kpp": {
+        "label": "КПП",
+        "type": "string",
+        "target": "Kpp"
+      }
+    },
+    "links": {}
+  },
+  "ManagerialUnit": {
+    "label": "Управленческое подразделение",
+    "fields": {
+      "Name": {
+        "label": "Наименование",
+        "type": "string",
+        "target": "Name"
+      },
+      "Kind": {
+        "label": "Вид",
+        "type": "string",
+        "target": "Kind"
+      },
+      "ParentGID": {
+        "label": "Код родителя",
+        "type": "string",
+        "target": "ParentGID"
+      }
+    },
+    "links": {
+      "ManagerialUnit": "ParentGID"
+    }
+  },
+  "AdministrativeUnit": {
+    "label": "Административное подразделение",
+    "fields": {
+      "Name": {
+        "label": "Наименование",
+        "type": "string",
+        "target": "Name"
+      },
+      "Kind": {
+        "label": "Вид",
+        "type": "string",
+        "target": "Kind"
+      },
+      "ParentGID": {
+        "label": "Код родителя",
+        "type": "string",
+        "target": "ParentGID"
+      },
+      "City": {
+        "label": "Город",
+        "type": "string",
+        "target": "City"
+      },
+      "Region": {
+        "label": "Регион",
+        "type": "string",
+        "target": "Region"
+      },
+      "LegalEntity": {
+        "label": "Код юрлица",
+        "type": "string",
+        "target": "LegalEntity"
+      }
+    },
+    "links": {
+      "AdministrativeUnit": "ParentGID",
+      "LegalEntity": "LegalEntity"
+    }
+  },
+  "RegularPosition": {
+    "label": "Регулярная должность",
+    "fields": {
+      "Name": {
+        "label": "Наименование",
+        "type": "string",
+        "target": "Name"
+      }
+    },
+    "links": {}
+  },
+  "Position": {
+    "label": "Штатная единица",
+    "fields": {
+      "Name": {
+        "label": "Наименование",
+        "type": "string",
+        "target": "Name"
+      },
+      "LegalEntity": {
+        "label": "Код юрлица",
+        "type": "string",
+        "target": "LegalEntity"
+      },
+      "OrgUnitGID": {
+        "label": "Код подразделения",
+        "type": "string",
+        "target": "OrgUnitGID"
+      },
+      "ManagerialGID": {
+        "label": "Код управления",
+        "type": "string",
+        "target": "ManagerialGID"
+      },
+      "RegularPositionGID": {
+        "label": "Код регулярной должности",
+        "type": "string",
+        "target": "RegularPositionGID"
+      }
+    },
+    "links": {
+      "LegalEntity": "LegalEntity",
+      "AdministrativeUnit": "OrgUnitGID",
+      "ManagerialUnit": "ManagerialGID",
+      "RegularPosition": "RegularPositionGID"
+    }
+  },
+  "Person": {
+    "label": "Физическое лицо",
+    "fields": {
+      "LastName": {
+        "label": "Фамилия",
+        "type": "string",
+        "target": "LastName"
+      },
+      "FirstName": {
+        "label": "Имя",
+        "type": "string",
+        "target": "FirstName"
+      },
+      "MiddleName": {
+        "label": "Отчество",
+        "type": "string",
+        "target": "MiddleName"
+      },
+      "FullName": {
+        "label": "ФИО",
+        "type": "string",
+        "target": "FullName"
+      },
+      "Email": {
+        "label": "Электронная почта",
+        "type": "string",
+        "target": "Email"
+      }
+    },
+    "links": {}
+  },
+  "Employee": {
+    "label": "Сотрудник",
+    "fields": {
+      "FullName": {
+        "label": "ФИО",
+        "type": "string",
+        "target": "FullName"
+      },
+      "EmployeeID": {
+        "label": "Табельный номер",
+        "type": "string",
+        "target": "EmployeeID"
+      },
+      "PersonGID": {
+        "label": "Код физлица",
+        "type": "string",
+        "target": "PersonGID"
+      },
+      "LegalEntity": {
+        "label": "Код юрлица",
+        "type": "string",
+        "target": "LegalEntity"
+      }
+    },
+    "links": {
+      "Person": "PersonGID",
+      "LegalEntity": "LegalEntity"
+    }
+  },
+  "Employment": {
+    "label": "Назначение",
+    "fields": {
+      "FullName": {
+        "label": "ФИО",
+        "type": "string",
+        "target": "FullName"
+      },
+      "PositionName": {
+        "label": "Должность",
+        "type": "string",
+        "target": "PositionName"
+      },
+      "PositionGID": {
+        "label": "Код штатной единицы",
+        "type": "string",
+        "target": "PositionGID"
+      },
+      "EmployeeGID": {
+        "label": "Код сотрудника",
+        "type": "string",
+        "target": "EmployeeGID"
+      },
+      "State": {
+        "label": "Состояние",
+        "type": "string",
+        "target": "State"
+      },
+      "HireDate": {
+        "label": "Дата приёма",
+        "type": "date",
+        "target": "HireDate"
+      },
+      "MainWorkPlace": {
+        "label": "Основное место работы",
+        "type": "boolean",
+        "target": "MainWorkPlace"
+      },
+      "EmploymentPercentage": {
+        "label": "Занятость, %",
+        "type": "double",
+        "target": "EmploymentPercentage"
+      },
+      "OperationMode": {
+        "label": "Режим работы",
+        "type": "string",
+        "target": "OperationMode"
+      }
+    },
+    "links": {
+      "Employee": "EmployeeGID",
+      "Position": "PositionGID"
+    }
+  }
+}

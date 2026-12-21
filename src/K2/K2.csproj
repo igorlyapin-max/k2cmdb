@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <Content Remove="state/**" />
+    <None Remove="state/**" />
+    <Content Update="catalog.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Update="schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../../ui/K2*.js" LogicalName="%(Filename)%(Extension)" />
+    <Compile Include="../Runtime.cs" />
+    <PackageReference Include="System.DirectoryServices.Protocols" Version="10.0.7" />
+    <PackageReference Include="ITfoxtec.Identity.Saml2" Version="4.23.1" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.19.0" />
+  </ItemGroup>
+</Project>
