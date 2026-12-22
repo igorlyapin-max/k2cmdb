@@ -1,129 +1,186 @@
-import schema from '../src/K2/schema.json' with {type:'json'};
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
-const catalog = JSON.parse(readFileSync(new URL('../src/K2/catalog.json',import.meta.url)));
-const {CMDBUILD_BASE_URL:url,CMDBUILD_USERNAME:user,CMDBUILD_PASSWORD:pass,CMDBUILD_SESSION_ID:session}=process.env;
-if(!url || !(session || user && pass)) throw Error('Задайте CMDBUILD_BASE_URL и CMDBUILD_USERNAME/PASSWORD или CMDBUILD_SESSION_ID');
-const base = url.replace(/\/$/,'')+'/services/rest/v3/';
-if(!/^https:|^http:\/\/(localhost|127\.0\.0\.1)(:|\/)/.test(base)) throw Error('Требуется HTTPS');
-const flags=new Set(process.argv.slice(2)), apply=flags.has('--apply'), remove=flags.has('--delete-test');
-if(remove && apply && !flags.has('--confirm-empty-test')) throw Error('Требуется --confirm-empty-test');
-let changes=0;
-async function api(path,method='GET',body){
-  if(method!=='GET'){
-    changes++;
-    if(!apply){console.log(method,path,body?.name||'');return}
-  }
-  const headers={'CMDBuild-View':'admin',...(session?{'CMDBuild-Authorization':session}:
-    {Authorization:'Basic '+Buffer.from(user+':'+pass).toString('base64')})};
-  if(body && !(body instanceof FormData)){headers['Content-Type']='application/json';body=JSON.stringify(body)}
-  const res=await fetch(base+path,{method,headers,body,redirect:'error'});
-  const json=res.status===204?{}:await res.json();
-  if(!res.ok||json.success===false) throw Error(method+' '+path+' '+res.status+' '+JSON.stringify(json.messages)?.slice(0,400));
-  return json.data;
-}
-const grants=(await api('sessions/current')).rolePrivileges;
-if(!grants.admin_classes_modify || !grants.admin_domains_modify || flags.has('--ui')&&!grants.admin_uicomponents_modify)
-  throw Error('Недостаточно административных прав');
-const classes=new Map((await api('classes?limit=10000&detailed=true')).map(c=>[c.name,c]));
-const domains=new Set((await api('domains?limit=10000')).map(d=>d.name));
-const attr=(name,description,type='string')=>({name,description,type,mode:'write',active:true,...(type==='string'?{maxLength:512}:{})});
-const flagsHr=[...schema.flags,schema.bindings.find(a=>a.name==='HrRobotExcluded')];
-const bindings=schema.bindings.filter(a=>a.name!=='HrRobotExcluded');
-const tests=[],relations=[];
-for(const [type,{fields,label,links}] of Object.entries(catalog)){
-  const name='K2Test'+type;
-  tests.push({name,description:'Тест Кадры: '+label,attributes:[...flagsHr,...bindings,...Object.values(fields).map(f=>attr(f.target,f.label,f.type))]});
-  for(const target in links)relations.push(['K2'+type+'To'+target,name,'K2Test'+target,catalog[target].label]);
-}
-tests.push({name:'K2TestBusinessObject',description:'Тест Кадры: Бизнес-объект',attributes:flagsHr});
-relations.push(['K2Responsible','K2TestBusinessObject','K2TestPerson','Ответственный']);
-relations.push(['K2TestOwner','K2TestBusinessObject','K2TestPerson','Владелец','N:1']);
-relations.push(['K2IdentityPerson','K2PersonIdentity','K2TestPerson','Физическое лицо','N:1']);
+// Shared transport only. Importing this module must not run bootstrap or load the current schema.
+export async function connect(url, {apply, ui = false}) {
+  const {CMDBUILD_USERNAME:user, CMDBUILD_PASSWORD:pass, CMDBUILD_SESSION_ID:session} = process.env;
+  if (!url || !(session || user && pass))
+    throw Error('Задайте CMDBUILD_BASE_URL и CMDBUILD_USERNAME/PASSWORD или CMDBUILD_SESSION_ID');
+  if (!URL.canParse(url)) throw Error('Проверьте CMDBUILD_BASE_URL');
+  const base = new URL(url);
+  if (base.username || base.password || base.search || base.hash ||
+      !(base.protocol === 'https:' || base.protocol === 'http:' && ['localhost','127.0.0.1'].includes(base.hostname)))
+    throw Error('Требуется HTTPS или локальный адрес CMDBuild');
+  base.pathname = base.pathname.replace(/\/$/, '') + '/services/rest/v3/';
+  const auth = session ? {'CMDBuild-Authorization':session} :
+    {Authorization:'Basic ' + Buffer.from(user + ':' + pass).toString('base64')};
 
-if(remove){
-  if(classes.has('K2PersonIdentity')&&(await api('classes/K2PersonIdentity/cards?limit=1')).length)
-    throw Error('Существуют кадровые привязки физлиц');
-  for(const t of tests)if(classes.has(t.name)){
-    if(classes.get(t.name).description!==t.description || (await api('classes/'+t.name+'/cards?limit=1')).length)
-      throw Error('Чужой или непустой класс '+t.name);
-  }
-  for(const [name,source,destination] of relations)if(domains.has(name)){
-    const d=await api('domains/'+name);
-    if(d.source!==source||d.destination!==destination)throw Error('Чужой домен '+name);
-  }
-  if(domains.has('K2TestOwner')&&(await api('classes/K2TestBusinessObject/attributes')).some(a=>a.name==='Owner'&&a.domain==='K2TestOwner'))
-    await api('classes/K2TestBusinessObject/attributes/Owner','DELETE');
-  if(domains.has('K2IdentityPerson')&&(await api('classes/K2PersonIdentity/attributes')).some(a=>a.name==='PersonCard'&&a.domain==='K2IdentityPerson'))
-    await api('classes/K2PersonIdentity/attributes/PersonCard','DELETE');
-  for(const [name] of relations)if(domains.has(name))await api('domains/'+name,'DELETE');
-  for(const t of tests.reverse())if(classes.has(t.name))await api('classes/'+t.name,'DELETE');
-}else{
-  for(const {name,description,attributes} of [...schema.technical,...tests]){
-    const path='classes/'+name;
-    if(!classes.has(name))await api('classes','POST',{name,description,type:'standard',active:true,prototype:false});
-    else if(classes.get(name).description!==description)throw Error('Занято имя '+name);
-    const existing=classes.has(name)||apply?await api(path+'/attributes'):[];
-    for(const a of attributes){
-      const prev=existing.find(t=>t.name===a.name);
-      if(!prev)await api(path+'/attributes','POST',a);
-      else if(prev.type!==a.type || a.unique&&!prev.unique || !prev.active)throw Error('Несовместимое поле '+name+'.'+a.name);
+  async function api(path, method = 'GET', body) {
+    if (method !== 'GET' && !apply) throw Error('Запись в dry-run запрещена');
+    const headers = {...auth};
+    if (path !== 'sessions/current' && !/^(classes\/[^/]+\/cards|domains\/[^/]+\/relations)(?:[/?]|$)/.test(path))
+      headers['CMDBuild-View'] = 'admin';
+    if (body && !(body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
     }
+    const res = await fetch(base.href + path, {method, headers, body, redirect:'error', signal:AbortSignal.timeout(60000)});
+    const failure = method + ' ' + path + ': HTTP ' + res.status + ' ' + (res.headers.get('x-request-id') || '');
+    if (!res.ok) throw Error(failure);
+    if (res.status === 204 && method !== 'GET') return;
+    const json = await res.json().catch(() => { throw Error('Некорректный JSON: ' + failure); });
+    if (!json || json.success === false || method === 'GET' && json.data == null) throw Error(failure);
+    return json;
   }
-  for(const [name,source,destination,label,cardinality='N:N'] of relations){
-    if(!domains.has(name)) await api('domains','POST',{name,source,destination,description:'Кадры: '+label,
-      descriptionDirect:label,descriptionInverse:'Связанные объекты',cardinality,active:true,sourceEditable:true,targetEditable:true});
-    else{
-      const old=await api('domains/'+name);
-      if(old.source!==source||old.destination!==destination||old.cardinality!==cardinality)throw Error('Другой домен '+name);
-    }
-  }
-  const testPath='classes/K2TestBusinessObject/attributes';
-  const owner=classes.has('K2TestBusinessObject')||apply?(await api(testPath)).find(a=>a.name==='Owner'):null;
-  if(!owner)await api(testPath,'POST',{...attr('Owner','Владелец','reference'),domain:'K2TestOwner',direction:'direct'});
-  else if(owner.type!=='reference'||owner.domain!=='K2TestOwner'||owner.direction!=='direct'||!owner.active)throw Error('Неверная ссылка Owner');
-  const path='classes/K2PersonIdentity/attributes';
-  const ref=classes.has('K2PersonIdentity')||apply?(await api(path)).find(a=>a.name==='PersonCard'):null;
-  if(!ref)await api(path,'POST',{...attr('PersonCard','Физическое лицо','reference'),domain:'K2IdentityPerson',direction:'direct'});
-  else if(ref.type!=='reference'||ref.domain!=='K2IdentityPerson'||ref.direction!=='direct'||!ref.active)throw Error('Неверная ссылка PersonCard');
-  const settings='classes/HrSyncSettings/cards';
-  if((!classes.has('HrSyncSettings')&&!apply)||!(await api(settings)).some(x=>x.Code==='K2'))
-    await api(settings,'POST',schema.settings);
-  const config='classes/K2SchemaConfig/cards';
-  if((!classes.has('K2SchemaConfig')&&!apply)||!(await api(config)).some(x=>x.RecordKey==='active')){
-    const entities=Object.fromEntries(tests.slice(0,-1).map((t,i)=>{
-      const type=Object.keys(catalog)[i]
-      return [type,{className:t.name,label:t.description,flag:'IsInactive',reason:'InactiveReason',full:true,
-        links:Object.fromEntries(Object.keys(catalog[type].links).map(k=>[k,'K2'+type+'To'+k]))}]
-    }))
-    await api(config,'POST',{Description:'active',RecordKey:'active',Payload:JSON.stringify({version:schema.version,entities,business:{}})})
-  }
-  if(flags.has('--ui')){
-    for(const [name,description,path] of [['K2Import','Кадровая выгрузка','components/widget'],['K2ResourceTransfer','Перепривязать ресурсы','components/widget'],['K2Mapping','Настройка кадровой интеграции','custompages']]){
-      const old=(await api(path)).find(x=>x.name===name);
-      if(old&&!flags.has('--replace-ui')&&!(flags.has('--replace-widgets')&&path==='components/widget'))continue;
-      const data=new FormData();
-      data.append('data',new Blob([JSON.stringify({name,description,active:true,devices:['default']})],{type:'application/json'}));
-      const bytes=execFileSync('zip',['-q','-j','-',name+'.js'],{cwd:new URL('../ui/',import.meta.url)});
-      data.append('file_0',new Blob([bytes],{type:'application/zip'}),name+'.zip');
-      await api(path+(old?'/'+old._id:''),old?'PUT':'POST',data);
-    }
-    for(const type in catalog){
-      const path='classes/K2Test'+type;
-      if(!apply&&!classes.has('K2Test'+type))continue;
-      const cls=await api(path);
-      const widgets=[['K2Import','Кадровая выгрузка']]
-      if(type==='Person')widgets.push(['K2ResourceTransfer','Перепривязать ресурсы'])
-      const count=cls.widgets.length
-      for(const [kind,label] of widgets)if(!cls.widgets.some(x=>x._type===kind)){
-        const id=randomUUID();
-        cls.widgets.push({_id:id,_type:kind,_config:'WidgetId="'+id+'"',_label:label,_active:true,_required:false,
-          _alwaysenabled:true,_hideincreation:kind==='K2ResourceTransfer',_hideinedit:false,_inline:false});
-      }
-      if(cls.widgets.length!==count)await api(path,'PUT',cls);
-    }
-  }
+  const get = async path => (await api(path)).data;
+  const list = async path => {
+    const limit = 100000;
+    const {data, meta} = await api(path + '?limit=' + limit + '&detailed=true');
+    if (!Array.isArray(data) || (meta?.total != null ? Number(meta.total) !== data.length : data.length >= limit))
+      throw Error('Неполная выборка: ' + path);
+    return data;
+  };
+  const grants = (await get('sessions/current')).rolePrivileges;
+  if (grants?.admin_classes_modify !== true || grants.admin_domains_modify !== true ||
+      ui && grants.admin_uicomponents_modify !== true)
+    throw Error('Недостаточно административных прав');
+  return {get, list, write:api};
 }
-console.log(apply?'Применено':'План',changes);
+
+const components = [
+  ['K2Import','Кадровая выгрузка','components/widget'],
+  ['K2ResourceTransfer','Перепривязать ресурсы','components/widget'],
+  ['K2Mapping','Настройка кадровой интеграции','custompages']
+];
+
+function testModel() {
+  const schema = JSON.parse(readFileSync(new URL('../src/K2/schema.json', import.meta.url)));
+  const catalog = JSON.parse(readFileSync(new URL('../src/K2/catalog.json', import.meta.url)));
+  const binding = name => {
+    const field = schema.bindings.find(a => a.name === name);
+    if (!field) throw Error('Нет обязательного поля ' + name);
+    return field;
+  };
+  const common = [...schema.flags, binding('HrRobotExcluded')];
+  const attr = (name, description, type) => ({name, description, type, mode:'write', active:true,
+    ...(type === 'string' ? {maxLength:512} : {})});
+  const classes = [], domains = [];
+  function domain(name, source, destination, label, cardinality = 'N:N') {
+    domains.push({name, source, destination, description:'Кадры: ' + label, descriptionDirect:label,
+      descriptionInverse:'Связанные объекты', cardinality, active:true, sourceEditable:true, targetEditable:true});
+  }
+  for (const [type, spec] of Object.entries(catalog)) {
+    const name = 'K2Test' + type;
+    classes.push({name, description:'Тест Кадры: ' + spec.label,
+      fields:[...common, binding('HrExternalId'), ...Object.values(spec.fields).map(f => attr(f.target, f.label, f.type))],
+      widgets:components.slice(0, type === 'Person' ? 2 : 1)});
+    for (const target of Object.keys(spec.links))
+      domain('K2' + type + 'To' + target, name, 'K2Test' + target, catalog[target].label);
+  }
+  const business = 'K2TestBusinessObject';
+  classes.push({name:business, description:'Тест Кадры: Бизнес-объект', widgets:[],
+    fields:[...common, {...attr('Owner','Владелец','reference'), domain:'K2TestOwner', direction:'direct'}]});
+  domain('K2Responsible', business, 'K2TestPerson', 'Ответственный');
+  domain('K2TestOwner', business, 'K2TestPerson', 'Владелец', 'N:1');
+  return {classes, domains};
+}
+
+function upload(name, description) {
+  const data = new FormData();
+  data.append('data', new Blob([JSON.stringify({name, description, active:true, devices:['default']})], {type:'application/json'}));
+  const bytes = execFileSync('zip', ['-q','-j','-',name + '.js'], {cwd:new URL('../ui/', import.meta.url)});
+  data.append('file_0', new Blob([bytes], {type:'application/zip'}), name + '.zip');
+  return data;
+}
+
+async function bootstrap() {
+  const flags = new Set(process.argv.slice(2));
+  const apply = flags.has('--apply'), ui = flags.has('--ui');
+  if ([...flags].some(f => !['--ui','--replace-ui','--replace-widgets','--apply','--dry-run'].includes(f)) ||
+      flags.has('--replace-ui') && flags.has('--replace-widgets') ||
+      apply && flags.has('--dry-run') || !ui && (flags.has('--replace-ui') || flags.has('--replace-widgets')))
+    throw Error('bootstrap.mjs [--ui [--replace-ui | --replace-widgets]] [--apply | --dry-run]');
+  const model = testModel();
+  const {get, list, write} = await connect(process.env.CMDBUILD_BASE_URL, {apply, ui});
+
+  async function plan(replace) {
+    const operations = [], references = [], widgets = [];
+    const classes = await list('classes'), domains = await list('domains');
+    for (const {name, description, fields, widgets:required} of model.classes) {
+      const path = 'classes/' + name;
+      const exists = classes.some(c => c.name.toLowerCase() === name.toLowerCase());
+      const cls = exists ? await get(path) : null;
+      if (!cls) operations.push(['POST','classes',{name, description, type:'standard', active:true, prototype:false}]);
+      else if (cls.name !== name || cls.description !== description || cls.type !== 'standard' || cls.prototype || !cls.active)
+        throw Error('Несовместимый класс ' + name);
+      const attrs = exists ? await list(path + '/attributes') : [];
+      if (attrs.some(a => /^Hr/.test(a.name) && !fields.some(f => f.name === a.name)))
+        throw Error('Лишние служебные поля ' + name + ': требуется чистый стенд');
+      for (const field of fields) {
+        const old = attrs.find(a => a.name.toLowerCase() === field.name.toLowerCase());
+        if (!old) {
+          const queue = field.type === 'reference' ? references : operations;
+          queue.push(['POST', path + '/attributes', field]);
+        } else if (old.name !== field.name || old.type !== field.type || !old.active || !old.writable || old.immutable ||
+                   old.mandatory && field.name.startsWith('Hr') ||
+                   field.unique && !old.unique || field.maxLength && !(old.maxLength >= field.maxLength) ||
+                   field.domain && (old.domain !== field.domain || old.direction !== field.direction))
+          throw Error('Несовместимое поле ' + name + '.' + field.name);
+      }
+      if (!ui || !required.length) continue;
+      const added = [];
+      for (const [kind, label] of required) {
+        const current = cls?.widgets?.filter(w => w._type === kind) ?? [];
+        if (current.length) {
+          if (current.length !== 1 || !current[0]._active) throw Error('Проверьте виджет ' + name + '.' + kind);
+          continue;
+        }
+        const id = randomUUID();
+        added.push({_id:id, _type:kind, _config:'WidgetId="' + id + '"', _label:label, _active:true,
+          _required:false, _alwaysenabled:true, _hideincreation:kind === 'K2ResourceTransfer',
+          _hideinedit:false, _inline:false});
+      }
+      if (added.length) widgets.push(['PUT', path, async () => {
+        const current = await get(path);
+        if (current.name !== name || current.description !== description ||
+            current.widgets?.some(w => added.some(a => a._type === w._type)))
+          throw Error('Изменился класс ' + name);
+        return {...current, widgets:[...(current.widgets ?? []), ...added]};
+      }]);
+    }
+    for (const d of model.domains) {
+      if (!domains.some(x => x.name.toLowerCase() === d.name.toLowerCase())) operations.push(['POST','domains',d]);
+      else {
+        const old = await get('domains/' + d.name);
+        if (['name','description','source','destination','cardinality','active','sourceEditable','targetEditable']
+            .some(k => old[k] !== d[k])) throw Error('Несовместимый домен ' + d.name);
+      }
+    }
+    operations.push(...references);
+    if (ui) for (const [name, description, path] of components) {
+      const matches = (await list(path)).filter(x => x.name.toLowerCase() === name.toLowerCase());
+      const old = matches[0];
+      if (matches.length > 1 || old && (old.name !== name || old.description !== description))
+        throw Error('Не подтверждена принадлежность компонента ' + name);
+      if (old && !(replace && (flags.has('--replace-ui') || flags.has('--replace-widgets') && path === 'components/widget'))) {
+        if (!old.active) throw Error('Компонент отключён: ' + name);
+        continue;
+      }
+      if (old && !/^[1-9]\d*$/.test(old._id)) throw Error('Некорректный ID компонента ' + name);
+      operations.push([old ? 'PUT' : 'POST', old ? path + '/' + old._id : path, apply ? upload(name, description) : {name}]);
+    }
+    return [...operations, ...widgets];
+  }
+
+  const operations = await plan(true);
+  for (const [method, path, data] of operations) {
+    console.log(method, path, data.name || '');
+    if (apply) await write(path, method, typeof data === 'function' ? await data() : data);
+  }
+  if (apply && operations.length && (await plan(false)).length) throw Error('Установка не подтверждена контрольным чтением');
+  console.log(apply ? 'Применено' : 'План', operations.length);
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await bootstrap();

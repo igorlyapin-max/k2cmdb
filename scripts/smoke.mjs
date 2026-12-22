@@ -179,7 +179,7 @@ try{
     await p.getByText('Save and close',{exact:true}).last().click({timeout:5000})
     await p.waitForFunction(async id=>{
       const cards=(await (await fetch('/cmdbuild/services/rest/v3/classes/K2TestPerson/cards?limit=10000')).json()).data
-      return cards.some(c=>c.HrExternalId===id&&c.HrEntityType==='Person'&&c.HrMappingProfile==='Person'&&c.HrSyncStatus==='Привязана')
+      return cards.some(c=>c.HrExternalId===id&&!c.HrRobotExcluded)
     },id,{timeout:9000,polling:600})
     console.log('persisted Person binding via CMDBuild Save and close',id)
     await p.waitForURL(/\/cards\/\d+\/view/,{timeout:8000})

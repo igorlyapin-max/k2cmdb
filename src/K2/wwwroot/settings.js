@@ -1,12 +1,14 @@
 import {access} from './access.js'
 import {schemaPages} from './schema.js'
 import {identityPage} from './identity.js'
+import {operations} from './operations.js'
+import {audit} from './audit.js'
 
 const labels={Always:'Всегда',OnCreate:'При создании',IfTargetEmpty:'Если поле пустое',IfSourceNotEmpty:'Если источник заполнен',ManualOnly:'Только вручную',Ignore:'Игнорировать',
   copy:'Без изменений',trim:'Обрезать пробелы',lower:'Строчные',upper:'Прописные',constant:'Константа',concat:'Объединить',template:'Шаблон',date:'Дата',number:'Число',enum:'Перечисление',lookup:'Справочник',reference:'Ссылка'}
 const options=arr=>Object.fromEntries(arr.map(x=>[x,labels[x]||x]))
 export async function setup(ui){
-  const {api,el,btn,table,choices,block,status,type,detail}=ui
+  const {api,el,btn,table,choices,status,type,detail}=ui
   const menu=document.getElementById('menu')
   document.getElementById('heading').textContent='Кадровая интеграция'
   detail.setAttribute('aria-label','Администрирование')
@@ -37,17 +39,44 @@ export async function setup(ui){
   menu.hidden=false
   const nav=el('nav')
   menu.append(nav)
-  const schema=schemaPages({...ui,label,fold,changed:()=>dirty=true,saved:leave,open})
+  async function writing(box,action){
+    if(box.inert)return
+    box.inert=true
+    try{return await action()}finally{box.inert=false}
+  }
+  const adminUi={...ui,label,fold,changed:()=>dirty=true,leave,open,writing}
+  const schema=schemaPages({...adminUi,saved:leave})
   const sections={}
   const deploy='Развёртывание схемы'
-  if(account.admin)sections[deploy]=schema.setup
+  const merging='Объединение карточек'
+  if(account.admin){
+    const startMerge=(className,ids)=>open(merging,{className,ids})
+    Object.assign(sections,{
+      'Аудит данных':box=>audit({...adminUi,detail:box,startMerge}),
+      [merging]:async(box,{className='',ids=[]}={})=>{
+        const {merge}=await import('./merge.js')
+        if(box.isConnected)await merge({...adminUi,detail:box,className,ids})
+      },
+      'Идентификация':identityPage(adminUi),...operations(adminUi),
+      'Настройки':settings,'Аудит схемы':schema.audit,[deploy]:schema.setup,'Журнал операций':schema.history
+    })
+  }
   sections['Маппинг']=mapping
-  if(account.admin)Object.assign(sections,{'Идентификация':identityPage({...ui,label,fold,open,leave,changed:()=>dirty=true}),
-    'Настройки':settings,'Авторизация':auth.settings,'Журнал операций':schema.history})
+  if(account.admin)sections['Авторизация']=auth.settings
   if(auth.provider==='Local')sections['Смена пароля']=auth.change
-  for(const title of Object.keys(sections))nav.append(btn(title,()=>open(title)))
+  const groups={
+    'Схема и аудит':['Аудит схемы',deploy,'Журнал операций','Маппинг'],
+    'Проверка данных':['Аудит данных',merging,'Идентификация'],
+    'Кадровые процессы':['Увольнения','Замещения','Конфликты','Задания','Состояние системы'],
+    'Управление':['Настройки','Авторизация','Смена пароля']
+  }
+  for(const [group,titles] of Object.entries(groups)){
+    const available=titles.filter(t=>sections[t])
+    if(available.length)nav.append(el('strong',group))
+    for(const title of available)nav.append(btn(title,()=>open(title)))
+  }
   menu.append(btn('Выйти',async()=>{if(guard())await auth.logout()}))
-  async function open(title){
+  async function open(title,args){
     if(!guard())return false
     leave()
     page?.dispatchEvent(new Event('dispose'))
@@ -56,11 +85,11 @@ export async function setup(ui){
     for(const b of nav.children)b.setAttribute('aria-current',b.textContent===title?'page':'false')
     type.hidden=true
     status('Загрузка…')
-    try{await sections[title](box)}
+    try{await sections[title](box,args)}
     catch(err){
       if(page===box){
         status(err.message,true)
-        box.append(btn('Повторить',()=>open(title)))
+        box.append(btn('Повторить',()=>open(title,args)))
       }
     }
     return true
@@ -96,6 +125,8 @@ export async function setup(ui){
         table(['Класс CMDBuild','Ключ HR','Атрибут CMDBuild'],[[draft.className,state.keys[key],'HrExternalId']]),
         system,el('h3','Бизнес-атрибуты'))
       const grid=el('div'),preview=el('div')
+      let generation=0
+      function invalidate(){generation++;preview.replaceChildren()}
       const visible=new Set(draft.rules.filter(r=>mandatory.has(r.target)))
       function add(target){
         const src=Object.keys(sources).find(k=>spec.fields[k].target===target)||draft.rules[0]?.source||profile.rules[0].source
@@ -137,7 +168,7 @@ export async function setup(ui){
           optionsBox.hidden=!optionsBox.hidden;b.setAttribute('aria-expanded',String(!optionsBox.hidden))
         }))
         if(canEdit&&!required)tools.append(icon('\uf2ed','Удалить поле',()=>{
-          draft.rules.splice(draft.rules.indexOf(r),1);dirty=true;preview.replaceChildren();draw()
+          draft.rules.splice(draft.rules.indexOf(r),1);dirty=true;invalidate();draw()
         }))
         line.append(label('Источник',source),label('Атрибут CMDBuild',target),tools,optionsBox)
         return line
@@ -147,7 +178,7 @@ export async function setup(ui){
         const optional=draft.rules.filter(r=>!visible.has(r))
         grid.replaceChildren(...draft.rules.filter(r=>visible.has(r)).map(row))
         if(canEdit)grid.append(btn('Добавить поле',()=>{
-          add('');preview.replaceChildren();draw();grid.querySelector('.rule:last-of-type select')?.focus()
+          add('');invalidate();draw();grid.querySelector('.rule:last-of-type select')?.focus()
         }))
         if(optional.length){
           extra.replaceChildren(el('summary','Дополнительные поля · '+optional.length),...optional.map(row))
@@ -166,17 +197,22 @@ export async function setup(ui){
       const ensure=()=>{if(draft.rules.some(r=>!r.source||!r.target))throw Error('Выберите источник и поле назначения')}
       if(canEdit){
         foot.append(btn('Проверить',async()=>{
-          ensure();await api('mapping/validate',draft);status('Профиль прошёл проверку')
+          ensure()
+          const check=generation
+          await api('mapping/validate',draft)
+          if(preview.isConnected&&check===generation)status('Профиль прошёл проверку')
         }),btn('Опубликовать',async()=>{
           ensure()
           if(!confirm('Применить ко всем привязанным карточкам этого профиля?'))return
-          await api('mapping/profiles/'+key,draft,'PUT')
+          await writing(box,()=>api('mapping/profiles/'+key,draft,'PUT'))
           if(box.isConnected){leave();await open('Маппинг')}
         },'primary'))
         const test=fold('Предпросмотр')
         test.append(id,btn('Показать',async()=>{
           ensure()
+          const check=generation
           const changes=await api('mapping/preview',{type:key,id:id.value,profile:draft})
+          if(!preview.isConnected||check!==generation)return
           preview.replaceChildren(table(['Поле','Значение'],Object.entries(changes)))
         }),preview)
         box.append(test)
@@ -184,18 +220,18 @@ export async function setup(ui){
       const versions=state.versions.filter(p=>p.type===key)
       if(versions.length){
         const history=fold('История версий')
-        for(const prev of versions)history.append(btn('Версия '+prev.version,()=>guard()&&render(prev)))
+        for(const prev of versions)history.append(btn('Версия '+prev.version,()=>guard()&&writing(box,()=>render(prev))))
         box.append(history)
       }
       box.append(foot)
       dirty=canEdit&&version!==profile
-      box.oninput=e=>{if(e.target!==id)dirty=true;preview.replaceChildren()}
+      box.oninput=e=>{if(e.target!==id)dirty=true;invalidate()}
       status(spec.label+' · версия '+draft.version+(version!==profile?' · черновик':''))
     }
     await render()
   }
   async function settings(box){
-    const {settings,runs,conflicts,cases}=await api('sync/status')
+    const {settings,runs}=await api('sync/status')
     if(!box.isConnected)return
     const fields={Enabled:'Сверка включена',DryRun:'Проверка без записи',ReplacementWaitDays:'Ожидание, дней',
       InactiveFlagFieldName:'Поле неактуальности',InactiveReasonFieldName:'Поле причины',InactiveReasonSeparator:'Разделитель',
@@ -226,7 +262,7 @@ export async function setup(ui){
     const foot=el('footer')
     const save=btn('Сохранить настройки',async()=>{
       if((values.Enabled??settings.Enabled)&&!(values.DryRun??settings.DryRun)&&!confirm('Разрешить изменение карточек роботом?'))return
-      await api('sync/settings',values,'PUT')
+      await writing(box,()=>api('sync/settings',values,'PUT'))
       if(box.isConnected){leave();await open('Настройки')}
     },'primary')
     save.disabled=true
@@ -239,7 +275,7 @@ export async function setup(ui){
     journal.append(table(['Время','Карточки','Изменения','Привязки','Конфликты','Риск ложного увольнения','Проверка'],
       runs.reverse().map(x=>[x.time,x.scanned,x.changed,x.identityWrites,x.conflicts,x.warnings,x.dry?'Да':'Нет'])))
     if(runs[0]?.warnings||runs[0]?.infoUnavailable)box.append(el('p','Неполная идентификация: возможны ложные увольнения. Проверьте раздел «Идентификация».',{className:'warning'}))
-    box.append(el('h2','Настройки сверки'),grid,pick,foot,journal,block('Конфликты · '+conflicts.length,conflicts),block('Увольнения · '+cases.length,cases))
+    box.append(el('h2','Настройки сверки'),grid,pick,foot,journal)
     status(!settings.Enabled?'Сверка выключена':settings.DryRun?'Проверка без записи в управляемые карточки':'Запись разрешена')
   }
   if(account.admin){

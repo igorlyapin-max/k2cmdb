@@ -13,6 +13,7 @@ async function api(path,body,method=body?'POST':'GET'){
   const res=await fetch('api/v1/'+path,{method,headers:{'Content-Type':'application/json','X-K2':'1'},body:JSON.stringify(body)})
     .catch(()=>{throw Error('Нет связи с сервисом кадровой интеграции')})
   if(res.status===429)throw Error('Слишком много попыток. Повторите через минуту.')
+  if(res.status===204)return
   const data=await res.json().catch(()=>{throw Error('Сервис кадровой интеграции недоступен')})
   if(!res.ok){
     if(admin&&res.status===401&&data.title==='Требуется вход в K2')location.reload()
@@ -44,8 +45,31 @@ function table(head,rows){
   }
   return t
 }
-function block(title,value){
-  const d=el('details');d.append(el('summary',title),el('pre',JSON.stringify(value,null,2)));return d
+function records(headers,rows,cells,{placeholder,empty,state,filterTitle='Статус'}){
+  if(!rows.length)return el('p',empty)
+  const box=el('div','',{className:'records'})
+  const tools=el('div','',{className:'row'})
+  const query=el('input','',{type:'search',placeholder})
+  query.setAttribute('aria-label',placeholder)
+  const filter=choices({'':filterTitle+': все',...Object.fromEntries(rows.map(r=>[state(r),state(r)]))},'')
+  filter.setAttribute('aria-label',filterTitle)
+  tools.append(query,filter)
+  const grid=el('div','',{className:'records-grid'}),pager=el('footer')
+  const size=30
+  let offset=0
+  function draw(){
+    const term=query.value.trim().toLowerCase()
+    const matches=rows.filter(r=>(!filter.value||filter.value===state(r))&&
+      (!term||Object.values(r).some(v=>String(v??'').toLowerCase().includes(term))))
+    grid.replaceChildren(table(headers,matches.slice(offset,offset+size).map(cells)))
+    pager.replaceChildren(el('span',matches.length?(offset+1)+'–'+Math.min(matches.length,offset+size)+' из '+matches.length:'Совпадений нет'))
+    if(offset)pager.append(btn('Назад',()=>{offset-=size;draw()}))
+    if(offset+size<matches.length)pager.append(btn('Далее',()=>{offset+=size;draw()}))
+  }
+  query.oninput=filter.onchange=()=>{offset=0;draw()}
+  box.append(tools,grid,pager)
+  draw()
+  return box
 }
 function request(){
   return {type:type.value,id:current,cardId:ctx.id,className:ctx.className,card:ctx.card,readOnly:ctx.readOnly}
@@ -155,8 +179,8 @@ function comparison(rows){
   return view
 }
 
-async function checkCandidates(q,data,rev){
-  if(q.type!=='Person'||q.readOnly||data.importStatus!=='New'||ctx.card.HrExternalId)return false
+async function checkCandidates(q,rev){
+  if(q.type!=='Person'||q.readOnly||ctx.card.HrExternalId)return false
   const matches=await api('import/candidates',{id:q.id})
   if(rev!==sequence)return true
   if(!matches.length)return false
@@ -186,8 +210,18 @@ async function checkCandidates(q,data,rev){
     buttons.push(b)
     list.append(b)
   }
-  detail.replaceChildren(el('h2',data.name),el('h3','Совпадения ФИО в CMDBuild'),list,box)
-  if(!data.blocked)detail.append(btn('Это другой человек',()=>{choice++;showPreview(q,data,rev,matches)}))
+  detail.replaceChildren(el('h2',matches[0].name),el('h3','Совпадения ФИО в CMDBuild'),list,box)
+  detail.append(btn('Это другой человек',async()=>{
+    const n=++choice
+    if(q.cardId&&matches.some(c=>String(c.id)===String(q.cardId))){
+      scheduleSearch(true)
+      $('term').focus()
+      status('Текущая карточка отклонена. Выберите другую запись HR.')
+      return
+    }
+    const data=await api('import/preview',q)
+    if(rev===sequence&&choice===n)showPreview(q,data,rev,matches)
+  }))
   status('Проверьте совпадения ФИО: '+matches.length)
   return true
 }
@@ -243,7 +277,7 @@ function showPreview(q,data,rev,reviewed=[]){
   },'primary')
   apply.disabled=!!data.blocked||!hasChanges
   actions.append(apply)
-  if(bound&&!ctx.readOnly&&!ctx.card.HrRobotExcluded&&data.importStatus!=='Excluded')actions.append(unbind())
+  if(bound&&!ctx.readOnly&&!ctx.card.HrRobotExcluded&&!data.blocked)actions.append(unbind())
   detail.append(actions)
   if(ctx.id&&bound&&!data.blocked&&data.importStatus==='Current'&&Object.keys(types[q.type].links).length){
     const box=el('div')
@@ -261,25 +295,29 @@ async function select(id){
   keepSelectionVisible()
   const q=request()
   try{
+    if(await checkCandidates(q,rev)||rev!==sequence)return
     const preview=await api('import/preview',q)
-    if(rev===sequence&&await checkCandidates(q,preview,rev))return
     if(rev===sequence)showPreview(q,preview,rev)
   }catch(err){
     if(rev!==sequence)return
     detail.append(btn('Повторить проверку',()=>select(id)))
-    if(ctx.card.HrExternalId===id&&!ctx.readOnly&&!ctx.card.HrRobotExcluded)detail.append(unbind())
     showError(err)
   }
 }
 function unbind(){
-  return btn('Снять привязку',()=>{
-    if(confirm('Отключить автоматизацию для этой карточки?'))fill(Object.fromEntries(['HrExternalId','HrEntityType','HrMappingProfile','HrSyncStatus','HrLastSyncAt'].map(k=>[k,null])))
+  return btn('Снять привязку',async()=>{
+    const q=request(),rev=sequence
+    const path='import/unbind/preview'
+    const {token}=await api(path,q)
+    if(rev!==sequence||!confirm('Отключить автоматизацию для этой карточки?'))return
+    const {fields}=await api(path,{...q,token,confirm:true})
+    if(rev===sequence)fill(fields)
   })
 }
 async function widget(){
   if(resources){
     const {transfer}=await import('./resources.js')
-    return transfer({ctx,api,el,btn,table,status,detail,classes})
+    return transfer({ctx,api,el,btn,table,records,status,detail,classes})
   }
   const t=Object.keys(classes).find(k=>classes[k]===ctx.className)
   if(!t)throw Error('Нет профиля для класса '+ctx.className)
@@ -301,13 +339,26 @@ async function widget(){
   $('search').onsubmit=e=>{e.preventDefault();scheduleSearch(true)}
   input.disabled=false
   $('search').querySelector('button').disabled=false
+  if(ctx.id&&!ctx.readOnly){
+    try{
+      const key='k2.audit.search'
+      const hint=JSON.parse(sessionStorage.getItem(key))
+      if(hint&&hint.className===ctx.className&&hint.card===String(ctx.id)){
+        sessionStorage.removeItem(key)
+        if(hint.until>Date.now()&&hint.type===t){
+          input.value=hint.hr
+          scheduleSearch(true)
+        }
+      }
+    }catch{/* Storage may be disabled in an embedded view. Manual search still works. */}
+  }
   input.focus()
 }
 async function init(){
   if(admin){
     document.body.className='admin'
     const {setup}=await import('./settings.js')
-    await setup({api,el,btn,table,choices,block,status,type,detail})
+    await setup({api,el,btn,table,choices,records,status,type,detail})
   }else{
     ;({types,classes}=await api('catalog/types'))
     for(const [key,s] of Object.entries(types))type.add(new Option(s.label,key))

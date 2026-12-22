@@ -10,7 +10,10 @@ record Spec(string Label,Dictionary<string,Field> Fields,Dictionary<string,strin
     public static Spec Of(string type)=>All.TryGetValue(type,out var spec)?spec:throw new Fault(400,"Неизвестный тип");
 }
 record Item(string Type,string Id,string Name,JsonObject Fields,HashSet<string> Companies);
-record Job(string Legal,string Position,string Employee,string Person,DateOnly Hire,DateOnly? Last);
+record Job(string Legal,string Position,string Employee,string Person,DateOnly Hire,DateOnly? Last)
+{
+    internal (string,string,string,DateOnly) Key=>(Employee,Legal,Position,Hire);
+}
 class Snapshot
 {
     readonly Lazy<Catalog> catalog;
@@ -32,6 +35,7 @@ class Snapshot
     }
     public HashSet<string> InfoConflicts {get;}=[];
     public bool InfoUnavailable {get;set;}
+    public int HistoryDays {get;init;}=365;
     public Item Get(string type,string id)=>Items.GetValueOrDefault((type,id))??throw new Fault(404,"Объект отсутствует в выгрузке");
     public void Add(string type,string id,string name,JsonObject fields,string company="")
     {
@@ -42,7 +46,7 @@ class Snapshot
         }else Items.Add((type,id),new(type,id,name,fields,company==""?[]:[company]));
     }
 }
-class Source(IHttpClientFactory factory,IConfiguration config)
+class Source(IHttpClientFactory factory,IConfiguration config,Store? store=null)
 {
     readonly SemaphoreSlim gate=new(1,1);
     Snapshot? cache;
@@ -66,13 +70,14 @@ class Source(IHttpClientFactory factory,IConfiguration config)
         foreach(var group in employees.Values)
             if(group.Any(j=>j.Legal!=group[0].Legal||j.Person!=group[0].Person))
                 s.InfoConflicts.Add(group[0].Employee);
+        var enrichment=new Snapshot();
         foreach(var ids in employees.Keys.Chunk(200)){
             JsonObject[] rows;
             try{rows=await Call("Employee.Info",new{EmployeeGIDs=ids});}
             catch(Exception ex) when(ex is HttpRequestException or TaskCanceledException or JsonException or Fault){
                 // Optional enrichment: don't use a partial page after a failed request.
                 s.InfoUnavailable=true;
-                break;
+                return;
             }
             var requested=ids.ToHashSet();
             foreach(var row in rows){
@@ -81,24 +86,27 @@ class Source(IHttpClientFactory factory,IConfiguration config)
                 if(row["EmployeeInfo"] is not JsonObject info)continue;
                 if(info.S("LegalEntity")=="")continue;
                 if(info.S("LegalEntity")!=employees[id][0].Legal){
-                    s.InfoConflicts.Add(id);continue;
+                    enrichment.InfoConflicts.Add(id);continue;
                 }
                 if(info["PersonInfo"] is not JsonObject person||person["PhysicalGID"]==null)continue;
                 if(person["PhysicalGID"] is not JsonValue v||!v.TryGetValue<string>(out var physical)||physical.Length>512){
-                    s.InfoConflicts.Add(id);continue;
+                    enrichment.InfoConflicts.Add(id);continue;
                 }
                 if(string.IsNullOrWhiteSpace(physical))continue;
-                s.RegisterPhysical(id,physical);
+                enrichment.RegisterPhysical(id,physical);
             }
         }
+        foreach(var (key,value) in enrichment.Physical)s.Physical.Add(key,value);
+        foreach(var (key,value) in enrichment.ConflictingPhysical)s.ConflictingPhysical.Add(key,value);
+        s.InfoConflicts.UnionWith(enrichment.InfoConflicts);
     }
     public async Task<Snapshot> Read(bool fresh=false,IEnumerable<Job>? previous=null)
     {
         await gate.WaitAsync();
         try {
-            if(!fresh && cache!=null && expires>DateTime.UtcNow)return cache;
+            if(!fresh && previous==null && cache!=null && expires>DateTime.UtcNow)return cache;
             expires=DateTime.MinValue;
-            var s=await Load(previous);
+            var s=await Load(previous??store?.Observations().Values.SelectMany(row=>Observation.Read(row).Jobs));
             if(previous!=null)return s;
             expires=DateTime.UtcNow.AddMinutes(Math.Clamp(config.GetValue("HR:CacheMinutes",15),0,15));
             return cache=s;
@@ -106,7 +114,8 @@ class Source(IHttpClientFactory factory,IConfiguration config)
     }
     async Task<Snapshot> Load(IEnumerable<Job>? previous)
     {
-        var s=new Snapshot();
+        var s=new Snapshot{HistoryDays=config.GetValue("HR:HistoryDays",365)};
+        if(s.HistoryDays<1)throw new Fault(422,"Проверьте окно истории HR");
         var companies=await Call("LegalEntities");
         var ids=companies.Select(x=>x.S("LegalEntity")).ToArray();
         var required=config["HR:ExpectedCompanies"]?.Split(',',StringSplitOptions.TrimEntries);
@@ -146,7 +155,7 @@ class Source(IHttpClientFactory factory,IConfiguration config)
             s.Add("Position",id,p.S("Name"),new(){["Name"]=p.S("Name"),["LegalEntity"]=le,
                 ["OrgUnitGID"]=units.GetValueOrDefault(id),["ManagerialGID"]=managers.GetValueOrDefault(id)},le);
         }
-        var dismiss=new {legalEntities=ids,daysCount=config.GetValue("HR:HistoryDays",365),ExcludeWithdrawnPositions=false};
+        var dismiss=new {legalEntities=ids,daysCount=s.HistoryDays,ExcludeWithdrawnPositions=false};
         foreach(var path in new[]{"Positions.Hired","Positions.Dismissed","Positions.DismissalsHistory"}){
             var active=path=="Positions.Hired";
             foreach(var group in await Groups(path,active ? new {legalEntities=ids,onlyFullDefined=false,withDuplicateEmployees=true} : (object)dismiss))

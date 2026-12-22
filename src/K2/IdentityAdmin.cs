@@ -13,7 +13,7 @@ static class IdentityAdmin
         });
         api.MapGet("",async(Cmdb db,Profiles profiles,Source source)=>{
             var (hr,index,observations)=await Read(db,profiles,source);
-            var merge=new IdentityMerge(index,observations,await db.Cards("HrOffboardingCase"));
+            var merge=new IdentityMerge(index,observations,db.StoreDb.Cases());
             var companies=hr.Items.Values.Where(i=>i.Type=="LegalEntity").Select(i=>new{i.Id,i.Name,source=index.Sources.GetValueOrDefault(i.Id,"")});
             var coverage=hr.Active.Concat(hr.Dismissed).DistinctBy(j=>j.Employee)
                 .GroupBy(j=>index.Sources.GetValueOrDefault(j.Legal,""))
@@ -33,30 +33,35 @@ static class IdentityAdmin
         });
         api.MapPut("/sources",async(JsonObject q,Cmdb db,Source source)=>{
             var hr=await source.Read(true);
-            var row=await db.Record(Identities.Config,"sources");
-            var map=row==null?new():Cmdb.Payload(row);
+            var map=JsonSerializer.SerializeToNode(db.StoreDb.Sources()).Obj();
             foreach(var (id,_) in q){
                 if(!hr.Items.ContainsKey(("LegalEntity",id))||q.S(id) is not ("" or "SAP" or "1C"))
                     throw new Fault(422,"Проверьте юрлицо и источник");
                 if(q.S(id)=="")map.Remove(id);else map[id]=q.S(id);
             }
-            await db.Store(Identities.Config,"sources",map,row.S("_id"));
+            db.StoreDb.ConfigureSources(map);
             return new{saved=true};
         });
         api.MapPost("/migrate",async(Cmdb db,Profiles profiles,Source source)=>{
             var (_,index,_)=await Read(db,profiles,source);
-            return new{writes=await index.Migrate(db,directOnly:true)};
+            return new{writes=index.Migrate(db,directOnly:true)};
         });
-        api.MapPost("/confirm",async(JsonObject q,Cmdb db,Profiles profiles,Source source,HttpContext ctx,AdminAuth auth)=>{
+        api.MapPost("/confirm",async(JsonObject q,Cmdb db,Profiles profiles,Source source,HttpContext ctx,AdminAuth auth,Processing worker)=>{
             var (_,index,observations)=await Read(db,profiles,source);
-            var merge=new IdentityMerge(index,observations,await db.Cards("HrOffboardingCase"));
+            var merge=new IdentityMerge(index,observations,db.StoreDb.Cases());
             var actor=auth.Require(ctx,admin:true).Account.Login;
-            return await merge.Confirm(q,db,(await profiles.Config()).Entities["Person"],actor);
+            var result=await merge.Confirm(q,db,(await profiles.Config()).Entities["Person"],actor);
+            var id=JsonSerializer.SerializeToNode(result).S("operation");
+            if(id!=""){
+                await worker.Run(id);
+                if(db.StoreDb.Job(id).S("state")!="Completed")throw new Fault(409,"Проверьте задание объединения "+id);
+            }
+            return result;
         });
         api.MapPost("/events",async(JsonObject q,Cmdb db,Source source)=>{
             var hr=await source.Read();
             var id=q.S("employeeGID");
-            var previous=(await db.Cards("K2Observation")).SelectMany(row=>Cmdb.Payload(row).Deserialize<Observation>(JsonSerializerOptions.Web)!.Jobs);
+            var previous=db.StoreDb.Observations().Values.SelectMany(row=>Observation.Read(row).Jobs);
             var job=hr.Active.Concat(hr.Dismissed).Concat(previous).FirstOrDefault(j=>j.Employee==id)
                 ??throw new Fault(404,"Нет сотрудника в срезе");
             var rows=await source.Call("Employee.Events.History",new{EmployeeGIDs=new[]{id}});
@@ -67,7 +72,7 @@ static class IdentityAdmin
     }
     static async Task<(Snapshot,Identities,Dictionary<string,JsonObject>)> Read(Cmdb db,Profiles profiles,Source source){
         var cls=(await profiles.For("Person")).ClassName;
-        var observations=(await db.Cards("K2Observation")).ToDictionary(row=>row.S("RecordKey"));
+        var observations=db.StoreDb.Observations();
         var previous=observations.Values.SelectMany(row=>Observation.Read(row).Jobs);
         var hr=await source.Read(true,previous);
         return (hr,await Identities.Load(db,hr,cls),observations);

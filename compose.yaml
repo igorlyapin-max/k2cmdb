@@ -8,15 +8,20 @@ x-runtime: &runtime
 services:
   k2:
     build: .
+    restart: unless-stopped
     env_file:
       - path: .auth.env
         required: false
     environment:
       <<: *runtime
       CMDB__Url: ${CMDB_URL:?Set CMDB_URL}
+      # true only after verifying atomic If-Match on cards and relations. Default: manual reconciliation.
+      CMDB__VerifiedIfMatch: ${CMDB_VERIFIED_IF_MATCH:-false}
       CMDB__AdminUser: ${K2_CMDB_ADMIN_USER:-}
       CMDB__AdminPassword: ${K2_CMDB_ADMIN_PASSWORD:-}
       Auth__StateDir: /app/state
+      Storage__Path: /app/data/k2cmdb.db
+      Storage__RetentionDays: ${RETENTION_DAYS:-30}
       # false: активный режим; true: аварийный локальный вход, переключение провайдера заблокировано.
       Auth__ForceLocal: ${K2_FORCE_LOCAL:-false}
       HR__Url: ${HR_URL:?Set HR_URL}
@@ -30,14 +35,8 @@ services:
       CMDB__WorkerPassword: ${WORKER_PASSWORD:-}
       Access__Operators: ${OPERATORS:-}
     ports: ["127.0.0.1:5100:8080"]
-    volumes: ["auth-state:/app/state"]
-  mock:
-    profiles: ["test"]
-    build:
-      context: .
-      args: { PROJECT: Mock }
-    environment:
-      <<: *runtime
-    ports: ["127.0.0.1:5101:8080"]
+    volumes: ["auth-state:/app/state", "processing-data:/app/data"]
+# Test deployment is a standalone project: docker compose -f compose.test.yaml ...
 volumes:
   auth-state:
+  processing-data:

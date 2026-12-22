@@ -66,7 +66,7 @@ static class Runtime
     }
 }
 
-sealed class Fault(int status,string message): Exception(message)
+class Fault(int status,string message): Exception(message)
 {
     public int Status => status;
 }

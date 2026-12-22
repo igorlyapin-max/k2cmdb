@@ -16,7 +16,7 @@ class Enrichment(Cmdb db,Profiles profiles,Source source,Imports imports,Resourc
     }
     public static bool Matches(Profile p,JsonObject card,string name)=>
         card.ContainsKey("HrExternalId")&&card.ContainsKey("HrRobotExcluded")&&card.S("HrExternalId")==""&&
-        card.S("HrMappingProfile")==""&&card.S("HrEntityType")==""&&Normalize(name)!=""&&Normalize(Name(p,card))==Normalize(name);
+        Normalize(name)!=""&&Normalize(Name(p,card))==Normalize(name);
 
     public async Task<object> Candidates(JsonObject q){
         var profile=await profiles.For("Person");

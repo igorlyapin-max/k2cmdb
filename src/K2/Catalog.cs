@@ -12,7 +12,7 @@ record Binding(string ImportStatus,string? CmdbCardId)
         var saved=matches[0];
         string id=Cmdb.Id(saved.S("_id"));
         if(saved.Yes("HrRobotExcluded"))return new("Excluded",id);
-        if(saved.S("HrEntityType")!=type||saved.S("HrMappingProfile")!=type)return new("Conflict",id);
+        if(saved.S("HrExternalId")=="")return new("Conflict",id);
         return new(id==currentId?"Current":"Imported",id);
     }
 }
@@ -116,8 +116,10 @@ class Catalog
         var identities=type=="Person"?await Identities.Load(db,snapshot,profile.ClassName):null;
         var cards=identities==null?await db.Bindings(profile.ClassName,matches.Select(i=>i.Id).ToArray()):[];
         var bindings=cards.ToLookup(c=>c.S("HrExternalId"));
+        var reserved=db.StoreDb.ReservedKeys(profile.ClassName);
         var hits=matches.Select(i=>{
             var binding=identities?.Group(i.Id).Binding(q.S("cardId"))??Binding.Resolve(type,bindings[i.Id].ToArray(),q.S("cardId"));
+            if(reserved.Contains(i.Id))binding=new("Conflict",null);
             return new Hit(i.Id,type,i.Name,binding.ImportStatus,binding.CmdbCardId,catalog.Assignments(i,db.Visible));
         });
         return new(total,Limit,hits.ToArray());

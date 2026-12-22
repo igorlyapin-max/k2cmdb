@@ -22,8 +22,10 @@ Ext.define('CMDBuildUI.view.widgets.custom.K2Import.K2Import', {
                 }
                 if (event.data.action === 'k2-fill' && mode !== 'read') {
                     var fields = event.data.fields;
-                    if (!fields || Object.keys(fields).some(function(k){return !/^[A-Z][A-Za-z0-9_]*$/.test(k)})) return;
-                    target.set(fields);
+                    if (!fields || Object.keys(fields).some(function(k){return !/^[A-Za-z][A-Za-z0-9_]*$/.test(k)}))
+                        return Ext.Msg.alert('Кадровая выгрузка','Недопустимое имя поля. Проверьте маппинг.');
+                    try { target.set(fields); }
+                    catch (err) { return Ext.Msg.alert('Кадровая выгрузка','Ошибка заполнения полей. Проверьте типы данных.'); }
                     view.fireEvent('popupclose');
                 }
                 if (event.data.action === 'k2-enrich' && mode !== 'read') {

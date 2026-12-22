@@ -4,8 +4,10 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.RegularExpressions;
 
-class Cmdb(IHttpClientFactory clients,IConfiguration config)
+class Cmdb(IHttpClientFactory clients,IConfiguration config,Store store)
 {
+    public Store StoreDb=>store;
+    public bool WorkerConfigured=>!string.IsNullOrWhiteSpace(config["CMDB:WorkerUser"])&&!string.IsNullOrWhiteSpace(config["CMDB:WorkerPassword"]);
     private string? session;
     private AuthenticationHeaderValue? credentials;
     public bool Admin {get;private set;}
@@ -63,10 +65,12 @@ class Cmdb(IHttpClientFactory clients,IConfiguration config)
         return Admin||restricted==null||i.Companies.Count>0&&i.Companies.IsSubsetOf(restricted);
     }
     public void RequireAdmin(){if(!Admin)throw new Fault(403,"Нужен администратор интеграции");}
-    async Task<JsonNode?> Request(string path,string method="GET",object? body=null,bool schema=false)
+    async Task<JsonNode?> Request(string path,string method="GET",object? body=null,bool schema=false,
+        Action<string?>? tag=null,string? match=null)
     {
         var root=(config["CMDB:Url"]??"http://127.0.0.1:8090/cmdbuild").TrimEnd('/');
         using var req=new HttpRequestMessage(new(method),root+"/services/rest/v3/"+path);
+        if(match!=null)req.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(match));
         if(session!=null)req.Headers.Add("CMDBuild-Authorization",session);
         else req.Headers.Authorization=credentials??throw new Fault(401,"Нет учётных данных");
         if(schema){
@@ -75,6 +79,8 @@ class Cmdb(IHttpClientFactory clients,IConfiguration config)
         }
         if(body!=null)req.Content=body as HttpContent??JsonContent.Create(body);
         using var res=await clients.CreateClient("backend").SendAsync(req);
+        tag?.Invoke(res.Headers.ETag is {IsWeak:false} etag && etag.Tag!="*"?etag.Tag:null);
+        if((int)res.StatusCode==412)throw new Fault(409,"Версия изменилась во время записи");
         if(res.StatusCode==System.Net.HttpStatusCode.NoContent)return null;
         if(!res.IsSuccessStatusCode)throw new Fault((int)res.StatusCode,"CMDBuild отклонил запрос "+method+" "+path.Split('?')[0]);
         var json=await res.Content.ReadFromJsonAsync<JsonObject>();
@@ -108,6 +114,22 @@ class Cmdb(IHttpClientFactory clients,IConfiguration config)
         return rows.Select(r=>r.Obj()).ToArray();
     }
     public Task<JsonObject> Card(string cls,string id)=>Get(PathOf(cls)+"/"+Id(id));
+    public static string CardPath(string cls,string id)=>PathOf(cls)+"/"+Id(id);
+    public async Task<bool> SupportsCondition(string path){
+        if(!config.GetValue<bool>("CMDB:VerifiedIfMatch"))return false;
+        var supported=false;
+        await Request(path,tag:t=>supported=t!=null);
+        return supported;
+    }
+    public static string RelationPath(string domain,string id)=>"domains/"+Safe(domain)+"/relations/"+Id(id);
+    public async Task<JsonObject> Conditional(string path,string version,JsonObject? patch){
+        string? tag=null;
+        var current=(await Request(path,tag:t=>tag=t)).Obj();
+        if(version==""||version!=current.S("_beginDate"))throw new Fault(409,"Объект изменён");
+        if(tag==null||!config.GetValue<bool>("CMDB:VerifiedIfMatch"))throw new Fault(409,"Не подтверждена защита If-Match. Требуется ручная сверка: "+path);
+        var result=await Request(path,patch==null?"DELETE":"PUT",patch,match:tag);
+        return result as JsonObject??new();
+    }
     public async Task<JsonObject> Save(string cls,JsonObject fields,string id="") =>
         (await Request(PathOf(cls)+(id!=""?"/"+Id(id):""),id!=""?"PUT":"POST",fields)).Obj();
     public Task<JsonObject[]> Relations(string cls,string id)=>List(PathOf(cls)+"/"+Id(id)+"/relations");
@@ -116,9 +138,5 @@ class Cmdb(IHttpClientFactory clients,IConfiguration config)
     public Task<JsonNode?> Link(string domain,string src,string sid,string dst,string did,string id="")=>
         Request("domains/"+Safe(domain)+"/relations"+(id==""?"":"/"+Id(id)),id==""?"POST":"PUT",
           new {_type=domain,_sourceType=Safe(src),_sourceId=long.Parse(Id(sid)),_destinationType=Safe(dst),_destinationId=long.Parse(Id(did))});
-    public async Task<JsonObject> Settings()=> (await Cards("HrSyncSettings")).SingleOrDefault(x=>x.S("Code")==(config["Worker:SettingsCode"]??"K2"))??throw new Fault(503,"Нет настроек K2");
     public static JsonObject Payload(JsonObject row)=>JsonNode.Parse(row.S("Payload")).Obj();
-    public async Task<JsonObject?> Record(string cls,string key)=>(await Cards(cls)).SingleOrDefault(row=>row.S("RecordKey")==key);
-    public Task<JsonObject> Store(string cls,string key,object data,string id="")=>Save(cls,new(){
-        ["Description"]=key,["RecordKey"]=key,["Payload"]=System.Text.Json.JsonSerializer.Serialize(data,System.Text.Json.JsonSerializerOptions.Web)},id);
 }

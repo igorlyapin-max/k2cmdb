@@ -1,9 +1,9 @@
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
 record Rule(string Source,string Target,string Mode="Always",string Transform="copy",string Argument="",bool Clear=false);
+sealed class MappingFault(string type,int version,string target):Fault(422,$"Ошибка преобразования: {type} v{version}, поле {target}");
 record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<string,string> Links)
 {
     public static Profile Initial(string type,EntitySetup entity){
@@ -15,7 +15,7 @@ record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<
     }
     public static readonly string[] Modes=["Always","OnCreate","IfTargetEmpty","IfSourceNotEmpty","ManualOnly","Ignore"];
     public static readonly string[] Transforms=["copy","trim","upper","lower","concat","template","constant","date","number","enum","lookup","reference"];
-    public static readonly string[] Binding=["HrExternalId","HrEntityType","HrMappingProfile","HrLastSyncAt","HrSyncStatus"];
+    public static readonly string[] Binding=["HrExternalId"];
     public void Validate(Dictionary<string,JsonObject> attrs)
     {
         var spec=Spec.Of(Type);
@@ -34,7 +34,17 @@ record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<
             var target=attr.S("type");
             if(expected!=target && !(expected=="string"&&target=="text"||expected=="double"&&target=="integer"))
                 throw new Fault(422,"Тип не соответствует полю "+r.Target);
-            if(r.Transform is "enum" or "lookup" or "reference")JsonNode.Parse(r.Argument).Obj();
+            if(r.Transform is "enum" or "lookup" or "reference"){
+                try{
+                    var map=JsonNode.Parse(r.Argument).Obj();
+                    if(map.Count==0||map.Any(p=>string.IsNullOrWhiteSpace(p.Key)||p.Value is not JsonValue v||
+                        (r.Transform=="enum"? !v.TryGetValue<string>(out var label)||string.IsNullOrWhiteSpace(label):
+                            !v.TryGetValue<long>(out var id)||id<=0)))
+                        throw new MappingFault(Type,Version,r.Target);
+                }catch(Exception ex)when(ex is System.Text.Json.JsonException or ArgumentException or InvalidOperationException){
+                    throw new MappingFault(Type,Version,r.Target);
+                }
+            }
             if(r.Transform=="concat"&&r.Argument.Split(',').Any(k=>!spec.Fields.ContainsKey(k.Trim())))
                 throw new Fault(422,"Неверный список полей");
             if(r.Transform=="template"&&Regex.Matches(r.Argument,@"\{(\w+)\}").Any(m=>!spec.Fields.ContainsKey(m.Groups[1].Value)))
@@ -49,9 +59,7 @@ record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<
         if(current.S("HrExternalId")!="" && current.S("HrExternalId")!=item.Id)
             throw new Fault(409,"Сначала снимите старую привязку");
         var diff=Changes(item,current,create,manual);
-        if(current.S("HrExternalId")==""){
-            diff["HrExternalId"]=item.Id;diff["HrEntityType"]=Type;diff["HrMappingProfile"]=Type;diff["HrSyncStatus"]="Привязана";
-        }
+        if(current.S("HrExternalId")=="")diff["HrExternalId"]=item.Id;
         return diff;
     }
     JsonObject Changes(Item item,JsonObject current,bool create,bool manual)
@@ -63,15 +71,18 @@ record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<
                 r.Mode=="IfTargetEmpty"&&current.S(r.Target)!=""||r.Mode=="IfSourceNotEmpty"&&raw=="")continue;
             JsonNode? value=null;
             if(raw!=""||r.Transform is "template" or "concat" or "constant"){
-                value=r.Transform switch {
+                try{value=r.Transform switch {
                     "trim"=>raw.Trim(),"upper"=>raw.ToUpperInvariant(),"lower"=>raw.ToLowerInvariant(),
                     "concat"=>string.Join(" ",r.Argument.Split(',').Select(k=>item.Fields.S(k.Trim())).Where(x=>x!="")),
                     "constant"=>r.Argument,
                     "template"=>Regex.Replace(r.Argument,@"\{(\w+)\}",m=>item.Fields.S(m.Groups[1].Value)),
                     "date"=>DateOnly.Parse(raw,CultureInfo.InvariantCulture).ToString("yyyy-MM-dd"),
                     "number"=>decimal.Parse(raw,CultureInfo.InvariantCulture),
-                    "enum" or "lookup" or "reference"=>JsonNode.Parse(r.Argument)?[raw]?.DeepClone()??throw new Fault(422,"Нет соответствия: "+r.Target),
+                    "enum" or "lookup" or "reference"=>JsonNode.Parse(r.Argument)?[raw]?.DeepClone()??throw new MappingFault(Type,Version,r.Target),
                     _=>item.Fields[r.Source]?.DeepClone()};
+                }catch(Exception ex)when(ex is FormatException or OverflowException or System.Text.Json.JsonException or ArgumentException or InvalidOperationException){
+                    throw new MappingFault(Type,Version,r.Target);
+                }
             }
             if(string.IsNullOrWhiteSpace(value?.ToString())){
                 if(!r.Clear || r.Source=="Email")continue;
@@ -96,27 +107,17 @@ record Profile(string Type,string ClassName,int Version,Rule[] Rules,Dictionary<
 record Comparison(string Target,string Label,JsonNode? Current,JsonNode? After,bool Changed);
 class Profiles(Cmdb db)
 {
-    Dictionary<string,Profile>? profiles;
-    SchemaConfig? config;
-    public async Task<SchemaConfig> Config()=>config??=SchemaConfig.Parse(await db.Record("K2SchemaConfig","active")
+    MappingState? state;
+    MappingState State=>state??=db.StoreDb.LoadMappings();
+    public Task<SchemaConfig> Config()=>Task.FromResult(State.Config
         ??throw new Fault(409,"Сначала разверните схему K2CMDB"));
     public async Task<Dictionary<string,Spec>> Types()=>(await All()).ToDictionary(x=>x.Key,x=>{
         var spec=Spec.Of(x.Key);
         return spec with{Links=spec.Links.Where(l=>x.Value.Links.ContainsKey(l.Key)).ToDictionary()};
     });
     public async Task<Dictionary<string,Profile>> All(){
-        if(profiles!=null)return profiles;
         var entities=(await Config()).Entities;
-        var result=entities.ToDictionary(x=>x.Key,x=>Profile.Initial(x.Key,x.Value));
-        foreach(var row in await db.Cards("K2MappingProfile")){
-            var p=Cmdb.Payload(row).Deserialize<Profile>(JsonSerializerOptions.Web)!;
-            Spec.Of(p.Type);
-            if(!entities.TryGetValue(p.Type,out var e))continue;
-            if(p.ClassName!=e.ClassName||p.Rules.Any(r=>r.Target==e.Flag||r.Target==e.Reason))
-                throw new Fault(409,"Несовместимый профиль "+p.Type);
-            result[p.Type]=p with{Links=e.Links};
-        }
-        return profiles=result;
+        return entities.Keys.ToDictionary(type=>type,type=>State.Profiles[type]);
     }
     public async Task<Profile> For(string type){
         Spec.Of(type);
@@ -125,6 +126,15 @@ class Profiles(Cmdb db)
     public async Task<Dictionary<string,JsonObject>> Attrs(string cls)=>
         (await db.List("classes/"+Cmdb.Safe(cls)+"/attributes")).Where(a=>a.Yes("active")&&a.Yes("writable")&&a.Yes("_can_update"))
             .ToDictionary(a=>a.S("name"));
+    public static void CheckCreate(Dictionary<string,JsonObject> attrs,JsonObject payload){
+        foreach(var (name,a) in attrs)
+            if(a.Yes("writable")&&(a.Yes("mandatory")||name=="Description")&&string.IsNullOrWhiteSpace(payload.S(name)))
+                throw new Fault(422,"Не заполнено обязательное поле "+name);
+        foreach(var (name,value) in payload)
+            if(!attrs.TryGetValue(name,out var a)||!a.Yes("writable")||!a.Yes("_can_create")||
+               int.TryParse(a.S("maxLength"),out var len)&&len>0&&value?.ToString().Length>len)
+                throw new Fault(422,"Проверьте тип, длину и доступ к "+name);
+    }
     public async Task RequireMapped(Profile profile,Dictionary<string,JsonObject>? fields=null){
         var e=(await Config()).Entities[profile.Type];
         foreach(var (name,field) in fields??await Attrs(profile.ClassName))
@@ -154,20 +164,13 @@ class Profiles(Cmdb db)
         db.RequireAdmin();
         if(!await Robot.Gate.WaitAsync(0))throw new Fault(409,"Идёт сверка или развёртывание");
         try{
-            profiles=null;
+            state=null;
             var previous=await For(type);
             if(type!=draft.Type||previous.Version!=draft.Version)throw new Fault(409,"Обновите версию");
             await Validate(draft);
-            if(previous.ClassName!=draft.ClassName&&(await db.Cards(previous.ClassName)).Any(c=>c.S("HrExternalId")!=""))
-                throw new Fault(409,"В классе есть привязки");
-            var next=draft with{Version=previous.Version+1};
-            var row=await db.Record("K2MappingProfile",type);
-            var key=type+"-"+next.Version;
-            foreach(var (cls,payload) in new (string,object)[]{("K2ProfileVersion",previous),("K2MappingRule",next.Rules),("K2RelationRule",next.Links)}){
-                var old=await db.Record(cls,key);
-                await db.Store(cls,key,payload,old.S("_id"));
-            }
-            await db.Store("K2MappingProfile",type,next,row.S("_id"));
+            var next=draft with{Version=checked(previous.Version+1)};
+            db.StoreDb.PublishMapping(next,State.Revision);
+            state=null;
             return next;
         }finally{Robot.Gate.Release();}
     }

@@ -25,9 +25,9 @@ record ResourceRow(string Id,string ClassName,string CardId,string Name,string D
 record PersonTarget(string Id,string Name,string Code,string Version);
 record TransferPlan(PersonTarget From,PersonTarget To,ResourceRow[] Rows);
 
-class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets tickets,ILogger<Resources> logger)
+class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets tickets)
 {
-    const string Log="HrRelationTransferLog";
+    Store StoreDb=>db.StoreDb;
     readonly Dictionary<string,JsonObject[]> fields=[];
     readonly Dictionary<string,JsonObject> domains=[];
     readonly HashSet<(string Class,string Card,string Domain)> locked=[];
@@ -46,26 +46,28 @@ class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets ti
         flag=schema.Entities["Person"].Flag;
         business=(config["Worker:BusinessClasses"]??"K2TestBusinessObject").Split(',',StringSplitOptions.TrimEntries).ToHashSet();
         business.ExceptWith(schema.Entities.Values.Select(e=>e.ClassName));
-        business.ExceptWith(Manifest.Current.Technical.Select(t=>t.Name));
         business.RemoveWhere(x=>x.StartsWith("Hr",StringComparison.OrdinalIgnoreCase));
-        var filter=(await db.Settings()).S("TransferDomainFilter");
+        var filter=StoreDb.Settings().S("TransferDomainFilter");
         allowed=(config["Worker:ResponsibilityDomains"]??"K2Responsible").Split(',',StringSplitOptions.TrimEntries)
             .Where(d=>Eligible(filter,d)).ToHashSet();
         loaded=true;
     }
     async Task CheckCases(){
         await Setup();
-        var cases=(await db.Cards("HrSubstitutionCase")).Where(c=>c.S("CaseStatus") is "Active" or "Pending" or "Manual").ToArray();
-        var subs=cases.Select(c=>c.S("CaseId")).ToHashSet();
-        foreach(var c in cases)substituted.Add(c.S("OriginalPersonGID"));
-        foreach(var l in await db.Cards("HrObjectInvalidationLog"))
-            if(l.S("Result")=="Pending")invalidating.Add((l.S("ClassName"),l.S("CardId")));
-        foreach(var l in await db.Cards(Log))
-            if(l.S("Result")=="Pending"||subs.Contains(l.S("CaseId"))&&l.S("Result")!="Reversed")
-                locked.Add((l.S("SourceClass"),l.S("SourceCardId"),l.S("DomainName")));
-        foreach(var c in await db.Cards("HrOffboardingCase"))
-            if(c.S("CaseStatus")=="Waiting")busyPeople.Add(c.S("PersonGID"));
-        foreach(var alias in await db.Cards(Identities.Class)){
+        foreach(var c in StoreDb.Subs().Where(c=>c.S("CaseStatus") is not ("Closed" or "Cancelled" or "Returning")))
+            substituted.Add(c.S("OriginalPersonGID"));
+        foreach(var l in StoreDb.Query("""
+            SELECT i.class,i.card,i.domain FROM OperationItems i JOIN OperationBatches b ON b.id=i.batch
+            LEFT JOIN SubstitutionCases s ON b.caseId=s.CaseId
+            WHERE (b.state NOT IN ('Completed','Cancelled') AND NOT (b.kind='Return' AND b.state='RequiresReview' AND i.state IN ('Completed','Skipped')))
+               OR (b.kind='Substitute' AND s.CaseStatus='Active')
+            """)){
+            if(l.S("domain")=="")invalidating.Add((l.S("class"),l.S("card")));
+            else locked.Add((l.S("class"),l.S("card"),l.S("domain")));
+        }
+        foreach(var c in StoreDb.Cases())
+            if(c.S("CaseStatus") is "Waiting" or "Processing" or "Manual")busyPeople.Add(c.S("PersonGID"));
+        foreach(var alias in StoreDb.Aliases()){
             if(busyPeople.Contains(alias.S("PersonGID")))busyPeople.Add(alias.S("PrimaryGID"));
             if(substituted.Contains(alias.S("PersonGID")))substituted.Add(alias.S("PrimaryGID"));
         }
@@ -126,7 +128,8 @@ class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets ti
             return row with{Blocked=reason};
         }catch(Fault f)when(f.Status is 403 or 404){return row with{Blocked="Нет доступа или ресурс удалён"};}
     }
-    async Task<ResourceRow[]> Rows(string id,string? to=null,HashSet<string>? selected=null){
+    public async Task<ResourceRow[]> Rows(string id,string? to=null,HashSet<string>? selected=null){
+        await Setup();
         var links=(await db.Relations(personClass,id)).Where(Allowed).Where(l=>selected==null||selected.Contains(l.S("_id"))).DistinctBy(l=>l.S("_id"));
         List<ResourceRow> result=[];
         foreach(var l in links)result.Add(await Inspect(l,id,to));
@@ -150,11 +153,10 @@ class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets ti
         return new{from,to,rows,token=rows.Any(r=>r.Blocked=="")?tickets.Issue(db,plan):null};
     }
 
-    async Task<string> Move(ResourceRow row,TransferPlan plan,string batch){
+    public async Task<Work> Prepare(ResourceRow row,string old,string next){
+        await Setup();
         var id=row.CardId;
         var domain=row.Domain;
-        var old=plan.From.Id;
-        var next=plan.To.Id;
         var cls=row.ClassName;
         var patch=new JsonObject();
         if(row.Reference==""){
@@ -174,50 +176,33 @@ class Resources(Cmdb db,Profiles profiles,IConfiguration config,WidgetTickets ti
             patch["_sourceId"]=long.Parse(row.Direct?id:next);
             patch["_destinationId"]=long.Parse(row.Direct?next:id);
         }
-        var log=await db.Save(Log,new(){
-            ["Initiator"]=db.Actor,["BatchId"]=batch,["CaseId"]="Manual-"+batch,
-            ["OperationType"]=row.Reference==""?"ManualDomain":"ManualReference",["ReferenceField"]=row.Reference,
-            ["SourceClass"]=cls,["SourceCardId"]=id,["DomainName"]=domain,["OldTargetClass"]=personClass,
-            ["OldTargetCardId"]=old,["NewTargetClass"]=personClass,["NewTargetCardId"]=next,
-            ["TransferredAt"]=DateTime.UtcNow,["Result"]="Pending",["Notes"]=row.Id});
-        var version=row.Updated;
-        if(row.Reference!="")version=(await db.Save(cls,new(){[row.Reference]=long.Parse(next)},id)).S("_beginDate");
-        else await db.UpdateRelation(domain,row.Id,patch);
-        var current=(await db.Relations(cls,id)).Where(l=>l.S("_type")==domain).ToArray();
-        if(current.Any(l=>l.S("_destinationId")==old)||current.Count(l=>l.S("_destinationId")==next)!=1||
-           row.Reference!=""&&(await db.Card(cls,id)).S(row.Reference)!=next)
-            throw new Fault(502,"Не подтверждён перенос");
-        await db.Save(Log,new(){["Result"]="Done"},log.S("_id"));
-        return version;
+        else patch[row.Reference]=long.Parse(next);
+        return new(row,patch);
     }
-    public async Task<object> Apply(JsonObject q){
+    public async Task<IResult> Apply(JsonObject q){
         if(!await Robot.Gate.WaitAsync(0))throw new Fault(409,"Идёт сверка или перенос");
         try{
-            var plan=tickets.Take<TransferPlan>(db,q.S("token"));
+            if(!db.WorkerConfigured||db.Actor=="")throw new Fault(503,"Нужны инициатор и подключение робота");
+            var token=q.S("token");
+            var key=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(db.Actor+":"+token)));
+            var existing=StoreDb.Query("SELECT id FROM OperationBatches WHERE requestKey=$0",key).SingleOrDefault();
+            if(existing!=null)return Results.Json(new{id=existing.S("id")},statusCode:202);
+            var plan=tickets.Take<TransferPlan>(db,token);
             await CheckCases();
-            if(await Person(plan.From.Id)!=plan.From||await Person(plan.To.Id,true)!=plan.To)
-                throw new Fault(409,"Физлицо изменилось. Повторите проверку");
-            var batch=Guid.NewGuid().ToString("N");
-            var results=new List<object>();
-            var updated=new Dictionary<(string,string),string>();
-            foreach(var row in plan.Rows){
-                var status="Пропущен";
-                var message=row.Blocked;
-                if(message=="")try{
-                    var actual=(await Rows(plan.From.Id,plan.To.Id,[row.Id])).SingleOrDefault();
-                    var resource=(row.ClassName,row.CardId);
-                    var expected=row with{Updated=updated.GetValueOrDefault(resource,row.Updated)};
-                    if(actual!=expected)throw new Fault(409,"Состояние ресурса изменилось");
-                    updated[resource]=await Move(actual,plan,batch);
-                    status="Перенесён";
-                }catch(Exception ex) when(ex is Fault or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){
-                    status=ex is Fault {Status:409}?"Конфликт":"Ошибка";
-                    message=status=="Конфликт"?"Обновите список":"Проверьте связь и журнал переноса";
-                    logger.LogWarning("Manual batch {Batch} row failed {ErrorType}",batch,ex.GetType().Name);
-                }
-                results.Add(new{row.Id,row.Name,row.Domain,status,message});
+            var from=plan.From.Id;
+            var to=plan.To.Id;
+            if(await Person(from)!=plan.From||await Person(to,true)!=plan.To||StoreDb.Busy(from)||StoreDb.Busy(to))
+                throw new Fault(409,"Физлицо изменилось или занято. Повторите проверку");
+            var selected=plan.Rows.Where(r=>r.Blocked=="").ToArray();
+            var rows=await Rows(from,to,selected.Select(r=>r.Id).ToHashSet());
+            List<Work> items=[];
+            foreach(var r in selected){
+                if(!rows.Contains(r))throw new Fault(409,"Состояние ресурса изменилось");
+                items.Add(await Prepare(r,from,to));
             }
-            return new{batch,results};
+            var id=StoreDb.Enqueue(new("Manual",db.Actor,personClass,from,to,"",
+                new(FromVersion:plan.From.Version,ToVersion:plan.To.Version),items,key));
+            return Results.Json(new{id},statusCode:202);
         }finally{Robot.Gate.Release();}
     }
 }

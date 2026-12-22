@@ -8,6 +8,8 @@ src/**/bin
 src/**/obj
 **/*.local.json
 src/K2/state/
+src/K2/data/
+**/*.db*
 **/.env*
 **/.auth.env
 **/.codex

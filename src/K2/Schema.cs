@@ -3,8 +3,7 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-record TechnicalClass(string Name,string Description,JsonObject[] Attributes);
-record Manifest(int Version,Dictionary<string,string> Keys,JsonObject[] Bindings,JsonObject[] Flags,JsonObject Settings,TechnicalClass[] Technical)
+record Manifest(int Version,Dictionary<string,string> Keys,JsonObject[] Bindings,JsonObject[] Flags,JsonObject Settings)
 {
     public static readonly Manifest Current=JsonSerializer.Deserialize<Manifest>(
         File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"schema.json")),JsonSerializerOptions.Web)!;
@@ -22,14 +21,14 @@ record SchemaConfig(int Version,Dictionary<string,EntitySetup> Entities,Dictiona
 {
     public static SchemaConfig Empty=>new(Manifest.Current.Version,[],[]);
     public static SchemaConfig Parse(JsonObject row){
-        var config=Cmdb.Payload(row).Deserialize<SchemaConfig>(JsonSerializerOptions.Web)!;
+        var config=row.Deserialize<SchemaConfig>(JsonSerializerOptions.Web)!;
         config.Validate();
         return config;
     }
     public void Validate(){
         if(Version!=Manifest.Current.Version||Entities==null||Business==null)throw new Fault(422,"Неверная версия или формат схемы");
-        var names=Manifest.Current.Technical.Select(x=>x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var domains=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"K2IdentityPerson"};
+        var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var domains=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Class(string cls,string flag,string reason){
             if(!names.Add(Cmdb.Safe(cls)))throw new Fault(422,"Класс повторён или зарезервирован: "+cls);
             if(Cmdb.Safe(flag).Equals(Cmdb.Safe(reason),StringComparison.OrdinalIgnoreCase)||
@@ -51,7 +50,8 @@ record SchemaConfig(int Version,Dictionary<string,EntitySetup> Entities,Dictiona
         }
     }
 }
-record SchemaRequest(SchemaConfig Config,string[] CreateClasses,string[] CreateDomains,bool ReplaceComponents=false);
+record AttributeChoice(string Type,string Source,string Target,bool Create);
+record SchemaRequest(SchemaConfig Config,string[] CreateClasses,string[] CreateDomains,bool ReplaceComponents=false,AttributeChoice[]? Fields=null);
 record SchemaStep(string Kind,string Target,string State,string Note="",JsonObject? Data=null);
 record SchemaPlan(List<SchemaStep> Steps,string Revision){
     public bool Blocked=>Steps.Any(s=>s.State=="conflict");
@@ -59,7 +59,7 @@ record SchemaPlan(List<SchemaStep> Steps,string Revision){
     public object[] Rows=>Steps.Select(s=>(object)new{s.Kind,s.Target,s.State,s.Note}).ToArray();
 }
 
-class Schema(Cmdb db)
+partial class Schema(Cmdb db)
 {
     static Manifest Model=>Manifest.Current;
     static readonly Dictionary<string,(string Path,string Caption)> Components=new(){
@@ -68,55 +68,46 @@ class Schema(Cmdb db)
         ["K2Mapping"]=("custompages","Настройка кадровой интеграции")};
     Dictionary<string,JsonObject> classes=[],domains=[];
     Dictionary<string,Profile> published=[];
+    string revision="";
     public JsonObject? Active {get;private set;}
     public SchemaConfig? Config {get;private set;}
     public async Task Load(bool overview=false){
-        classes=(await db.Definitions("classes",!overview)).ToDictionary(c=>c.S("name"));
-        Active=null;Config=null;published=[];
-        if(classes.ContainsKey("K2SchemaConfig")&&await HasStorage("K2SchemaConfig")){
-            Active=await db.Record("K2SchemaConfig","active");
-            if(Active!=null)Config=SchemaConfig.Parse(Active);
-        }
+        var state=db.StoreDb.LoadMappings();
+        revision=state.Revision;
+        Config=state.Config;
+        Active=JsonSerializer.SerializeToNode(Config,JsonSerializerOptions.Web) as JsonObject;
+        published=state.Profiles.Where(x=>x.Value.Version>0).ToDictionary();
         if(overview)return;
-        if(classes.ContainsKey("K2MappingProfile")&&await HasStorage("K2MappingProfile")){
-            foreach(var row in await db.Cards("K2MappingProfile")){
-                var p=Cmdb.Payload(row).Deserialize<Profile>(JsonSerializerOptions.Web)!;
-                published.Add(p.Type,p);
-            }
-        }
+        classes=(await db.Definitions("classes")).ToDictionary(c=>c.S("name"));
         domains=(await db.Definitions("domains")).ToDictionary(d=>d.S("name"));
     }
-    public async Task<bool> HasStorage(string cls){
-        var fields=await db.Definitions("classes/"+cls+"/attributes");
-        return Model.Technical.Single(t=>t.Name==cls).Attributes.All(a=>
-            fields.Any(f=>f.S("name")==a.S("name")&&Manifest.Compatible(a,f)));
-    }
+    public Task<bool> HasStorage(string cls)=>Task.FromResult(db.StoreDb.Read(c=>
+        c.Query("SELECT name FROM sqlite_schema WHERE type='table' AND name=$0",cls).Length!=0));
     static bool Usable(JsonObject c)=>c.Yes("active")&&!c.Yes("prototype")&&c.S("type")=="standard";
     public object Catalog(){
-        var reserved=Model.Technical.Select(t=>t.Name).ToHashSet();
         return new{types=Spec.All,Model.Keys,Model.Version,config=Config??SchemaConfig.Empty,
-            classes=classes.Values.Where(c=>Usable(c)&&!reserved.Contains(c.S("name"))).Select(c=>new{name=c.S("name"),label=c.S("description")}),
+            classes=classes.Values.Where(Usable).Select(c=>new{name=c.S("name"),label=c.S("description")}),
             domains=domains.Values.Select(d=>new{name=d.S("name"),label=d.S("description")}),
             published=published.ToDictionary(x=>x.Key,x=>x.Value.ClassName)};
     }
-    public async Task<JsonObject[]> History(){
-        if(!classes.ContainsKey("K2SchemaDeployment")||!await HasStorage("K2SchemaDeployment"))return [];
-        return (await db.Cards("K2SchemaDeployment")).Select(Cmdb.Payload).ToArray();
-    }
+    public Task<JsonObject[]> History()=>Task.FromResult(db.StoreDb.DeploymentHistory()
+        .Select(p=>JsonSerializer.SerializeToNode(p,JsonSerializerOptions.Web).Obj()).ToArray());
     public async Task<SchemaPlan> Build(SchemaRequest request){
         var config=request.Config??throw new Fault(422,"Не задана схема");
         config.Validate();
+        if(request.Fields?.Any(x=>!config.Entities.ContainsKey(x.Type)||!Spec.Of(x.Type).Fields.ContainsKey(x.Source))==true)
+            throw new Fault(422,"Неизвестное поле профиля");
         if(request.CreateClasses==null||request.CreateDomains==null||config.Entities.Count==0)
             throw new Fault(422,"Выберите хотя бы одну кадровую сущность");
         var steps=new List<SchemaStep>();
         void Error(string kind,string target,string note)=>steps.Add(new(kind,target,"conflict",note));
-        async Task Inspect(string name,string label,IEnumerable<JsonObject> fields,bool create,bool technical=false){
+        async Task Inspect(string name,string label,IEnumerable<JsonObject> fields,bool create){
             var exists=classes.TryGetValue(name,out var cls);
             if(!exists&&!create){Error("class",name,"Класс не найден");return;}
             if(!exists&&classes.Keys.Any(k=>k.Equals(name,StringComparison.OrdinalIgnoreCase))){
                 Error("class",name,"Имя занято с другим регистром");return;
             }
-            if(exists&&(!Usable(cls!)||(technical||create)&&cls.S("description")!=label)){
+            if(exists&&(!Usable(cls!)||create&&cls.S("description")!=label)){
                 Error("class",name,"Несовместимый класс или занятое имя");return;
             }
             steps.Add(new("class",name,exists?"ready":"create",label));
@@ -131,7 +122,6 @@ class Schema(Cmdb db)
                 else steps.Add(new("attribute",path,old==null?"create":"ready",hint,field));
             }
         }
-        foreach(var t in Model.Technical)await Inspect(t.Name,t.Description,t.Attributes,true,true);
         JsonObject[] Flags(string flag,string reason){
             var pair=Model.Flags.Select(a=>a.Copy()).ToArray();
             pair[0]["name"]=flag;pair[1]["name"]=reason;
@@ -151,28 +141,14 @@ class Schema(Cmdb db)
                     Error("class",name,"Поле неактуальности используется в профиле");
             }
             if(e.Full&&name!="K2Test"+type)throw new Fault(422,"Полный тестовый профиль доступен только тестовым классам");
-            await Inspect(name,e.Label,[..Model.Bindings,..Flags(e.Flag,e.Reason)],request.CreateClasses.Contains(name));
+            var selected=(request.Fields??[]).Where(f=>f.Type==type).ToArray();
+            List<JsonObject> fields=[..Model.Bindings,..Flags(e.Flag,e.Reason)];
+            AddFields(type,e,selected,fields);
+            await Inspect(name,e.Label,fields,request.CreateClasses.Contains(name));
+            await CheckProfile(type,e,profile??Profile.Initial(type,e),fields,selected,steps);
         }
         foreach(var (name,b) in config.Business)
             await Inspect(name,"",[Model.Bindings.Single(a=>a.S("name")=="HrRobotExcluded"),..Flags(b.Flag,b.Reason)],false);
-        if(config.Entities.TryGetValue("Person",out var person)){
-            const string name="K2IdentityPerson";
-            var exists=domains.ContainsKey(name);
-            var d=exists?await db.Definition("domains/"+name):null;
-            if(exists&&(!d.Yes("active")||d.S("source")!=Identities.Class||d.S("destination")!=person.ClassName||d.S("cardinality")!="N:1"))
-                Error("domain",name,"Несовместимая связь идентификации");
-            else if(!exists&&!db.Grants.Yes("admin_domains_modify"))Error("domain",name,"Нет права admin_domains_modify");
-            else steps.Add(new("domain",name,exists?"ready":"create","Идентификаторы → "+person.ClassName,new(){
-                ["name"]=name,["description"]="Кадры: Идентификация",["source"]=Identities.Class,["destination"]=person.ClassName,
-                ["descriptionDirect"]="Физическое лицо",["descriptionInverse"]="Кадровые идентификаторы",["cardinality"]="N:1",
-                ["active"]=true,["sourceEditable"]=true,["targetEditable"]=true}));
-            var attrs=classes.ContainsKey(Identities.Class)?await db.Definitions("classes/"+Identities.Class+"/attributes"):[];
-            var existing=attrs.FirstOrDefault(a=>a.S("name")=="PersonCard");
-            var field=new JsonObject{["name"]="PersonCard",["description"]="Физическое лицо",["type"]="reference",
-                ["domain"]=name,["direction"]="direct",["active"]=true,["mode"]="write"};
-            if(existing!=null&&!Manifest.Compatible(field,existing))Error("attribute",Identities.Class+".PersonCard","Неверная ссылка на физлицо");
-            else steps.Add(new("attribute",Identities.Class+".PersonCard",existing==null?"create":"ready","Физическое лицо",field));
-        }
         foreach(var (type,e) in config.Entities)
         foreach(var (target,name) in e.Links){
             var dest=config.Entities[target].ClassName;
@@ -193,7 +169,7 @@ class Schema(Cmdb db)
                 ["active"]=true,["sourceEditable"]=true,["targetEditable"]=true}));
         }
         foreach(var (name,component) in Components){
-            if(name=="K2ResourceTransfer"&&person==null)continue;
+            if(name=="K2ResourceTransfer"&&!config.Entities.ContainsKey("Person"))continue;
             var old=(await db.Definitions(component.Path)).SingleOrDefault(c=>c.S("name")==name);
             var state=old==null?"create":request.ReplaceComponents?"update":"ready";
             if(state!="ready"&&!db.Grants.Yes("admin_uicomponents_modify"))Error("component",name,"Нет права admin_uicomponents_modify");
@@ -206,11 +182,9 @@ class Schema(Cmdb db)
             if(widget!=null&&!widget.Yes("_active"))Error("widget",e.ClassName,"Виджет отключён: "+kind);
             else steps.Add(new("widget",e.ClassName,widget==null?"create":"ready",Components[kind].Caption,new(){["kind"]=kind}));
         }
-        var settings=classes.ContainsKey("HrSyncSettings")&&(await db.Cards("HrSyncSettings")).Any(c=>c.S("Code")=="K2");
-        steps.Add(new("settings","K2",settings?"ready":"create"));
-        var saved=JsonNode.DeepEquals(Active==null?null:Cmdb.Payload(Active),JsonSerializer.SerializeToNode(config,JsonSerializerOptions.Web));
-        steps.Add(new("config","K2SchemaConfig",saved?"ready":Active==null?"create":"update","Активная схема"));
-        return new(steps,Active.S("_beginDate")+":"+string.Join(',',published.Values.OrderBy(p=>p.Type).Select(p=>p.Type+p.Version)));
+        var saved=JsonNode.DeepEquals(Active,JsonSerializer.SerializeToNode(config,JsonSerializerOptions.Web));
+        steps.Add(new("config","K2",saved&&!steps.Any(s=>s.Kind=="profile")?"ready":Active==null?"create":"update","Активная схема"));
+        return new(steps,revision);
     }
     public async Task Execute(SchemaStep s,SchemaConfig config){
         var name=s.Target;
@@ -243,8 +217,7 @@ class Schema(Cmdb db)
                     ["_hideincreation"]=kind=="K2ResourceTransfer",["_hideinedit"]=false,["_inline"]=false});
                 await db.Define("classes/"+name,card,true);
                 break;
-            case "settings":await db.Save("HrSyncSettings",Model.Settings.Copy());break;
-            case "config":await db.Store("K2SchemaConfig","active",config,Active.S("_id"));break;
+            case "config":db.StoreDb.ActivateMapping(config,revision);break;
             default:throw new InvalidOperationException();
         }
     }

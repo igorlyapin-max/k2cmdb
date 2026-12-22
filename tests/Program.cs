@@ -14,6 +14,16 @@ var s=new Snapshot();
 var before=new Observation([old],1);
 string Case(int n,Observation? obs=null)=>Offboarding.Decide(s,"F1",obs??before,day.AddDays(n),day.AddDays(60)).State;
 Check(Case(1)=="Unconfirmed","absence is not dismissal");
+var proof=new[]{old with{Last=day}};
+Check(Offboarding.Decide(s,"F1",before,day.AddDays(6),day.AddDays(60),evidence:proof).State=="Unconfirmed","missing dismissal inside history cannot be recycled");
+Check(Offboarding.Decide(s,"F1",before,day.AddDays(500),day.AddDays(400),evidence:proof).State=="Expired","confirmed dismissal survives history truncation");
+var later=new Snapshot{HistoryDays=5};
+later.Active.Add(replacement);
+Check(Offboarding.Decide(later,"F1",before,day.AddDays(6),day.AddDays(60),evidence:proof).Successor=="F3","successor after dismissal has left HR window");
+try{
+    Profiles.CheckCreate(new(){["Required"]=new(){["writable"]=true,["mandatory"]=true}},new());
+    throw new Exception("missing required automatic field");
+}catch(Fault ex){Check(ex.Status==422,"missing automatic mandatory value blocks creation");}
 s.History.Add(old with{Last=day});
 Check(Case(1)=="Unconfirmed","history only");
 s.Dismissed.Add(old with{Last=day});
@@ -84,11 +94,11 @@ Check(assignments[1].Incomplete&&assignments[1].ManagerialPath.Length==2,"cycle 
 Check(assignments[2].Incomplete&&assignments[2].ManagerialPath.Single()=="Филиал","missing parent");
 var partial=cat.Assignments(hit.Matches[0],i=>i.Id!="M1"&&i.Id!="E3");
 Check(partial.Length==2&&partial[0].Incomplete&&partial[0].ManagerialPath.Single()=="Отдел","restricted paths");
-var existing=new JsonObject{["_id"]=42,["HrEntityType"]="Person",["HrMappingProfile"]="Person"};
+var existing=new JsonObject{["_id"]=42,["HrExternalId"]="F1"};
 Check(Binding.Resolve("Person",[],"").ImportStatus=="New","unbound");
 Check(Binding.Resolve("Person",[existing],"").ImportStatus=="Imported","already imported");
 Check(Binding.Resolve("Person",[existing],"42").ImportStatus=="Current","current card");
-Check(Binding.Resolve("Employee",[existing],"").ImportStatus=="Conflict","inconsistent binding");
+Check(Binding.Resolve("Employee",[existing,existing],"").ImportStatus=="Conflict","duplicate binding");
 existing["HrRobotExcluded"]=true;
 Check(Binding.Resolve("Person",[existing],"42").ImportStatus=="Excluded","excluded binding");
 var attrs=new Dictionary<string,JsonObject>{{"LastName",new(){["description"]="Фамилия"}},{"FullName",new()}};
@@ -131,7 +141,7 @@ var hr=new Snapshot();
 hr.Dismissed.Add(old with{Last=day});
 hr.Active.Add(replacement);
 hr.Physical["E1"]=hr.Physical["E3"]="SAP-X";
-JsonObject Bound(int id,string key)=>new(){["_id"]=id,["HrExternalId"]=key,["HrEntityType"]="Person",["HrMappingProfile"]="Person"};
+JsonObject Bound(int id,string key)=>new(){["_id"]=id,["HrExternalId"]=key};
 var first=Bound(1,"F1");
 var second=Bound(2,"F3");
 var sap=new Dictionary<string,string>{{"1","SAP"},{"2","1C"}};
@@ -199,5 +209,67 @@ Check(Enrichment.Matches(p,candidateCard,"Семенов Иван"),"full name t
 candidateCard["HrExternalId"]="F1";
 Check(!Enrichment.Matches(p,candidateCard,"Семенов Иван"),"no enrichment of bound cards");
 Check(Resources.Eligible("*","Owner")&&Resources.Eligible("Primary, Owner","Owner")&&!Resources.Eligible("Primary","Owner"),"transfer domain filter");
+var dir=Directory.CreateTempSubdirectory("k2-check-");
+try{
+    var path=Path.Combine(dir.FullName,"test.db");
+    bool missing=false,locked=false,rollback=false;
+    try{using var invalid=new Store(path);}catch(InvalidOperationException){missing=true;}
+    Check(missing&&!File.Exists(path),"missing volume never silently initialized");
+    string batchId;
+    using(var db=new Store(path,true)){
+        db.Check();
+        try{using var extra=new Store(path);}catch(IOException){locked=true;}
+        Check(locked,"exclusive writer");
+        db.SetConfig(TestConfig.Create());
+        Check(db.Settings().S("ReplacementWaitDays")=="60"&&db.Settings().Yes("DryRun"),"safe defaults");
+        db.Configure(new(){["ReplacementWaitDays"]=45});
+        var one=Processing.Change(first,new(){["IsInactive"]=true});
+        var batch=new Batch("Manual","tester","Person","1","2","",new(),[one,one]);
+        try{db.Enqueue(batch);}catch(Microsoft.Data.Sqlite.SqliteException e)when(e.SqliteErrorCode==19){rollback=true;}
+        Check(rollback&&db.Query("SELECT * FROM OperationBatches").Length==0&&db.Query("SELECT * FROM OperationItems").Length==0,
+            "whole plan rolled back on duplicate item");
+        batchId=db.Enqueue(batch with{Items=[one]});
+        db.Progress(batchId,"Paused");
+        db.Progress(batchId,"Running");
+        Check(db.Job(batchId).S("state")=="Paused","worker cannot override pause");
+        db.Write(c=>{Store.Observe(c,"F1",new([old,old with{Person="F2"}],1));return 0;});
+        var busyItem=Processing.Change(second,new(){["IsInactive"]=true});
+        db.Exec("INSERT INTO SubstitutionCases(CaseId,OriginalPersonGID,CaseStatus) VALUES('sub','F1','Pending')");
+        var temp=batch with{Kind="Substitute",CaseId="sub",Items=[busyItem]};
+        var jobId=db.Enqueue(temp);
+        db.Exec("UPDATE OperationItems SET state='Completed' WHERE batch=$0",jobId);
+        db.Progress(jobId,"Verifying");
+        db.Finish(db.Job(jobId),temp.Context);
+        bool reserved=false;
+        try{db.Enqueue(temp with{Kind="Transfer",CaseId="unrelated"});}catch(Fault e)when(e.Status==409){reserved=true;}
+        Check(reserved,"temporary ownership cannot be transferred onward");
+        Check(db.Enqueue(temp with{Kind="Return"})!="","only matching return can use reserved resource");
+        db.Exec("INSERT INTO OffboardingCases(CaseId,PersonGID,CaseStatus) VALUES('case','F1','Waiting')");
+        db.Exec("INSERT INTO DismissalEvidence(caseId,jobs) VALUES('case',$0)",Store.Encode(proof));
+        db.Exec("""
+            ALTER TABLE DismissalEvidence DROP COLUMN confirmedAt;
+            ALTER TABLE OffboardingCases DROP COLUMN Review;
+            ALTER TABLE OffboardingCases DROP COLUMN Resolution;
+            PRAGMA user_version=1;
+            """);
+    }
+    using var reopened=new Store(path);
+    Check(reopened.Query("PRAGMA user_version")[0].S("user_version")=="2"&&reopened.Evidence("case").Single()==proof[0],
+        "v1 migration retains live cases and evidence");
+    var corrected=new Snapshot();
+    corrected.Dismissed.Add(old with{Last=day.AddDays(2)});
+    reopened.RefreshEvidence("case",corrected,before,["F1"],day.AddDays(4),true);
+    Check(reopened.Query("SELECT confirmedAt FROM DismissalEvidence")[0].S("confirmedAt")!="","date of HR confirmation");
+    var aged=reopened.RefreshEvidence("case",later,before,["F1"],day.AddDays(8),true);
+    Check(Offboarding.Decide(later,"F1",before,day.AddDays(8),day.AddDays(60),evidence:aged).State=="Manual",
+        "corrected dismissal survives expiry and blocks premature successor");
+    reopened.RefreshEvidence("case",s,before,["F1"],day.AddDays(4),false);
+    var withdrawn=reopened.RefreshEvidence("case",new Snapshot(),before,["F1"],day.AddDays(4),true);
+    Check(withdrawn.Length==0&&reopened.Evidence("case").Length==0,"withdrawn evidence cannot reappear after expiry");
+    Check(reopened.Settings().S("ReplacementWaitDays")=="45"&&reopened.LoadMappings().Profiles.Count==Spec.All.Count,
+        "settings and mappings survive restart");
+    Check(reopened.Items(batchId).Length==1&&reopened.Busy("1")&&reopened.Busy("2"),"unfinished tasks retain both locks");
+    Check(Observation.Read(reopened.Observations()["F1"]).Jobs.Single()==old,"employment snapshot roundtrip");
+}finally{dir.Delete(true);}
 Console.WriteLine($"{total} checks passed");
 if(args.Contains("--live"))await Live.Run();

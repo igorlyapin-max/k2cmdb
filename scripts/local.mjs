@@ -31,10 +31,10 @@ proxy.on('error',e=>{console.error(e.code);stop()});
 for(const name of ['Mock','K2']){
   const cwd=resolve('src',name);
   const env={PATH:process.env.PATH,HOME:process.env.HOME,ASPNETCORE_ENVIRONMENT:'Development',
-    HR__ExpectedCompanies:'1,2,3',HR__CacheMinutes:'0',AD__ManagerGids:'E1,E2,E3,E4,E5,E6',Logging__CollectorEnabled:'true',
+    HR__Url:'http://127.0.0.1:5101',HR__ExpectedCompanies:'1,2,3',HR__CacheMinutes:'0',AD__ManagerGids:'E1,E2,E3,E4,E5,E6',Logging__CollectorEnabled:'true',
     Worker__ResponsibilityDomains:'K2Responsible,K2TestOwner'};
   for(const [k,v] of Object.entries(process.env))
-    if(k.startsWith('DebugLogging__')||name==='K2'&&/^(CMDB|Worker|Access|Auth|Secrets)__/.test(k))env[k]=v;
+    if(k.startsWith('DebugLogging__')||name==='K2'&&/^(CMDB|Worker|Access|Auth|Secrets|Storage)__/.test(k))env[k]=v;
   const child=spawn(process.env.DOTNET||'dotnet',['bin/Debug/net10.0/'+name+'.dll'],{cwd,env});
   children.push(child);
   child.on('exit',stop);

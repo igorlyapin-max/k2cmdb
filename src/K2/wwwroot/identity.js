@@ -1,7 +1,7 @@
 const sources={'':'Не задан',SAP:'SAP','1C':'1С'}
 const states={Conflict:'Конфликт',Incomplete:'Неполные данные',Confirmed:'Подтверждено'}
 const method={Auto:'Автоматически',Manual:'Вручную'}
-export function identityPage({api,el,btn,choices,table,label,fold,status,open,leave,changed}){
+export function identityPage({api,el,btn,choices,table,label,fold,status,open,leave,changed,writing}){
   return async box=>{
     const data=await api('identity')
     if(!box.isConnected)return
@@ -15,7 +15,7 @@ export function identityPage({api,el,btn,choices,table,label,fold,status,open,le
     const config=fold('Источники по юрлицам')
     const save=btn('Сохранить источники',async()=>{
       if(!draft.size||!confirm('Подтвердить соответствия юрлиц кадровым источникам? Это изменит проверку занятости.'))return
-      await api('identity/sources',Object.fromEntries(draft),'PUT')
+      await writing(box,()=>api('identity/sources',Object.fromEntries(draft),'PUT'))
       await reload()
     },'primary')
     save.disabled=true
@@ -33,8 +33,9 @@ export function identityPage({api,el,btn,choices,table,label,fold,status,open,le
     })),save)
     const migrate=btn('Перенести существующие привязки',async()=>{
       if(draft.size)throw Error('Сначала сохраните источники')
-      if(!confirm('Записать прямые привязки в служебный класс? Карточки физлиц не изменятся.'))return
-      const result=await api('identity/migrate',{})
+      if(!confirm('Записать прямые привязки в SQLite? Карточки физлиц не изменятся.'))return
+      const result=await writing(box,()=>api('identity/migrate',{}))
+      if(!box.isConnected)return
       await reload()
       status('Записано привязок: '+result.writes)
     })
@@ -69,12 +70,12 @@ export function identityPage({api,el,btn,choices,table,label,fold,status,open,le
           (cases.length?'\nБудут отменены кейсы увольнения:\n'+cases.map(c=>c.id+' ('+c.key+', до '+c.until+')').join('\n')+
             '\nПосле повторного подтверждения увольнения срок ожидания начнётся заново.':'')
         if(!confirm(message))return
-        await api('identity/confirm',{personGID:e.key,cardId:id,duplicates,expected,cancelWaiting:cases.length>0})
+        await writing(box,()=>api('identity/confirm',{personGID:e.key,cardId:id,duplicates,expected,cancelWaiting:cases.length>0}))
         await reload()
       },'primary')
       actions.append(label('Основная карточка',number),confirmBinding,btn('Закрыть',()=>editor.hidden=true))
       if(e.invalid){confirmBinding.disabled=true;other.append(el('p',e.pending?
-        'Незавершённое объединение. Проверьте журнал K2IdentityMerge.':
+        'Незавершённое объединение. Проверьте раздел «Задания».':
         'Противоречие источника или привязки. Требуется проверка данных.',{className:'Conflict'}))}
       editor.replaceChildren(el('h3',e.key),el('p',[method[e.method]||'Не сохранено',e.confirmedAt&&new Date(e.confirmedAt).toLocaleString('ru-RU')].filter(Boolean).join(' · ')),other,actions,events)
       for(const c of e.cards)other.append(btn('№ '+c.id+' · '+c.key+(c.excluded?' · исключена':''),()=>number.value=c.id))

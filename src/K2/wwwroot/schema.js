@@ -1,6 +1,8 @@
 const names={class:'Класс',attribute:'Атрибут',domain:'Домен',component:'Компонент',widget:'Виджет',settings:'Настройки',config:'Конфигурация'}
 const states={create:'Создать',update:'Обновить',ready:'Готово',conflict:'Конфликт',running:'Выполняется',failed:'Ошибка',done:'Завершено'}
 const modes={none:'Не использовать',existing:'Выбрать существующий',create:'Создать новый'}
+Object.assign(names,{mapping:'Правило',profile:'Профиль',access:'Доступ'})
+Object.assign(states,{warning:'Предупреждение',unused:'Не используется',denied:'Недостаточно прав'})
 const date=value=>new Date(value).toLocaleString('ru-RU')
 
 export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,saved,open}){
@@ -21,6 +23,15 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
     status('Запусков: '+runs.length)
     box.append(el('h2','Журнал развёртываний'),...runs.map(showRun))
   }
+  async function audit(box){
+    const {steps}=await api('audit/schema',{})
+    const labels={...states,ready:'Соответствует',conflict:'Ошибка',create:'Отсутствует'}
+    const result=el('div','',{className:'records-grid'})
+    result.append(table(['Проверка','Объект','Результат','Описание'],steps.map(s=>[
+      names[s.kind],s.target,el('strong',labels[s.state],{className:['ready','unused'].includes(s.state)?'':'warning'}),s.note])))
+    box.replaceChildren(el('h2','Аудит схемы'),row(btn('Проверить снова',()=>audit(box)),btn('Развёртывание схемы',()=>open('Развёртывание схемы'))),result)
+    status('Требуют внимания: '+steps.filter(s=>!['unused','ready'].includes(s.state)).length)
+  }
   async function setup(box){
     const catalog=await api('schema/catalog')
     const config=catalog.config
@@ -31,7 +42,50 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
     const editing=el('fieldset'),entities=el('div'),links=fold('Домены связей'),business=fold('Связанные бизнес-объекты')
     const result=el('div'),advanced=fold('Компоненты интерфейса')
     const replace=el('input','',{type:'checkbox'})
-    const classModes={},linkModes={},cache=new Map()
+    const classModes={},linkModes={},cache=new Map(),selected={}
+    const template=choices({custom:'Произвольный',minimal:'Минимальный',org:'Организационный',all:'Полный'},'custom')
+    template.onchange=()=>{
+      if(template.value==='custom')return
+      const included={minimal:['Person'],org:['Person','Employee','LegalEntity','ManagerialUnit'],all:Object.keys(types)}[template.value]
+      for(const type of Object.keys(types)){
+        if(!included.includes(type)){
+          classModes[type]='none';delete config.entities[type];delete selected[type]
+        }else if(!config.entities[type]){
+          const name='K2'+type
+          classModes[type]=initial[type]||ids.has(name)?'existing':'create'
+          config.entities[type]=structuredClone(initial[type]||{className:name,label:types[type].label,flag:'IsInactive',reason:'InactiveReason',links:{}})
+        }
+      }
+      drawEntities();invalidate()
+    }
+    function attributes(type,entity){
+      const section=fold('Предметные атрибуты')
+      section.ontoggle=async()=>{
+        if(!section.open||section.children.length>1)return
+        const cls=entity.className
+        if(ids.has(cls)&&!cache.has(cls))cache.set(cls,await api('schema/fields/'+encodeURIComponent(cls)))
+        const entries=selected[type]??={}
+        for(const [source,f] of Object.entries(types[type].fields)){
+          const title=f.label+' · '+f.type
+          const mode=choices({...modes,none:'Не добавлять'},entries[source]?(entries[source].create?'create':'existing'):'none')
+          const line=el('div')
+          const pick=el('div')
+          line.append(label(title,mode),pick)
+          function draw(){
+            pick.replaceChildren()
+            if(mode.value==='none'){delete entries[source];return}
+            const create=mode.value==='create'
+            const [l,c]=lookup(create?[]:(cache.get(cls)||[]).filter(a=>a.type===f.type||f.type==='string'&&a.type==='text'),
+              entries[source]?.target??(create?f.target:''),'Атрибут CMDBuild')
+            c.oninput=()=>entries[source]={type,source,create,target:c.value.trim()}
+            c.oninput();pick.append(l)
+          }
+          mode.onchange=()=>{delete entries[source];draw();invalidate()}
+          draw();section.append(line)
+        }
+      }
+      return section
+    }
     let revision=0
     function invalidate(){
       revision++;changed()
@@ -96,6 +150,7 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
         mode.setAttribute('aria-label',spec.label)
         line.append(title,mode)
         mode.onchange=()=>{
+          delete selected[type];template.value='custom'
           classModes[type]=mode.value
           if(mode.value==='none')delete config.entities[type]
           else{
@@ -123,8 +178,10 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
               e.full=initial[type]?.className===e.className&&!!initial[type]?.full
             }
             fields.querySelector('details').replaceWith(marks(e.className,e))
+            delete selected[type]
+            fields.lastChild.replaceWith(attributes(type,e))
           }
-          fields.append(marks(e.className,e))
+          fields.append(marks(e.className,e),attributes(type,e))
           line.append(fields)
         }
         entities.append(line)
@@ -156,7 +213,7 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
           else if(!domains.some(d=>d.name===name))throw Error('Выберите домен: '+types[type].label+' → '+types[target].label)
         }
       }
-      return {config,createClasses,createDomains,replaceComponents:replace.checked}
+      return {config,createClasses,createDomains,replaceComponents:replace.checked,fields:Object.values(selected).flatMap(v=>Object.values(v))}
     }
     async function preview(){
       result.replaceChildren()
@@ -177,7 +234,7 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
       result.append(unchanged)
       if(plan.id)result.append(btn('Развернуть схему',async()=>{
         if(!confirm('Применить изменения в CMDBuild?\n'+counts))return
-        if(replace.checked&&!confirm('Заменить существующие компоненты K2Import и K2Mapping?'))return
+        if(replace.checked&&!confirm('Заменить установленные компоненты K2Import, K2ResourceTransfer и K2Mapping?'))return
         editing.disabled=true
         const bar=el('progress','',{max:pending.length,value:0})
         result.replaceChildren(bar)
@@ -199,7 +256,7 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
           result.replaceChildren(report)
           if(run.state==='done'){
             saved()
-            result.append(btn('Открыть маппинг',()=>open('Маппинг')))
+            result.append(btn('Открыть маппинг',()=>open('Маппинг')),btn('Повторный аудит',()=>open('Аудит схемы')))
             replace.checked=false
           }
           status(run.error||'Схема развёрнута',!!run.error)
@@ -209,9 +266,9 @@ export function schemaPages({api,el,btn,choices,table,status,label,fold,changed,
     }
     drawEntities();drawBusiness()
     advanced.append(label('Обновить установленные компоненты',replace))
-    editing.append(entities,links,business,advanced,btn('Проверить схему',preview,'primary'))
+    editing.append(label('Шаблон',template),entities,links,business,advanced,btn('Проверить схему',preview,'primary'))
     box.append(el('h2','Развёртывание схемы'),editing,result)
     status('Схема v'+catalog.version+' · подключено: '+Object.keys(config.entities).length)
   }
-  return {setup,history}
+  return {setup,history,audit}
 }

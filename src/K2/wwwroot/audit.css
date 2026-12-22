@@ -1,0 +1,21 @@
+.admin #detail>.data-audit{max-width:1280px}
+.data-audit .operations-title h2{margin-right:auto}
+.data-audit form.row{margin:16px 0}
+.data-audit .row label{min-width:min(152px,100%)}
+.data-audit .audit-selection:not(:empty){margin:12px 0}
+.data-audit .audit-grid{overflow-x:auto}
+.data-audit table{table-layout:fixed;min-width:780px}
+.data-audit td{vertical-align:top}
+.data-audit td small{display:block;margin:5px 0}
+.data-audit td input[type=checkbox]{vertical-align:middle;margin:0 6px 0 0}
+.data-audit td button{padding:5px 8px;margin-bottom:5px}
+.data-audit td strong{color:#086a61}
+.data-audit footer{justify-content:flex-end}
+.data-audit footer span{margin-right:auto}
+@media(max-width:580px){
+  .data-audit table,.data-audit tbody,.data-audit tr,.data-audit td{display:block;min-width:0}
+  .data-audit tr:first-child{display:none}
+  .data-audit td{border:0;padding:3px}
+  .data-audit tr{padding:10px 0;border-top:1px solid #dce6e9}
+  .data-audit td button{margin-right:6px}
+}

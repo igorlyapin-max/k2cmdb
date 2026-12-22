@@ -1,14 +1,9 @@
-x-logging: &logging
-  driver: syslog
-  options:
-    syslog-address: ${SYSLOG_ADDRESS:?Set SYSLOG_ADDRESS}
-    tag: "k2cmdb/{{.Name}}"
 services:
   k2:
-    logging: *logging
-    environment:
-      Logging__CollectorEnabled: "true"
-  mock:
-    logging: *logging
+    logging:
+      driver: syslog
+      options:
+        syslog-address: ${SYSLOG_ADDRESS:?Set SYSLOG_ADDRESS}
+        tag: "k2cmdb/{{.Name}}"
     environment:
       Logging__CollectorEnabled: "true"

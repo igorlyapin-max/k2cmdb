@@ -8,22 +8,8 @@ record Progress(string Id,string Actor,DateTimeOffset Started,string State,int T
 class Deployments(ILogger<Deployments> logger)
 {
     readonly MemoryCache cache=new(new MemoryCacheOptions{SizeLimit=256});
-    readonly object gate=new();
-    readonly Dictionary<string,Progress> recent=[];
-    void Update(Progress item){
-        lock(gate){
-            recent[item.Id]=item;
-            if(recent.Count>50)recent.Remove(recent.Keys.First());
-        }
-    }
-    Progress? Find(string id){lock(gate)return recent.GetValueOrDefault(id);}
-    async Task<Progress[]> History(Schema schema){
-        await schema.Load(overview:true);
-        var all=(await schema.History()).Select(x=>x.Deserialize<Progress>(JsonSerializerOptions.Web)!).ToDictionary(x=>x.Id);
-        lock(gate)foreach(var pair in recent)all[pair.Key]=pair.Value;
-        return all.Values.OrderByDescending(x=>x.Started).ToArray();
-    }
     public void Map(WebApplication app){
+        app.Services.GetRequiredService<Store>().InterruptDeployments();
         var group=app.MapGroup("/api/v1/schema");
         group.AddEndpointFilter(async (inv,next)=>{
             var ctx=inv.HttpContext;
@@ -35,10 +21,11 @@ class Deployments(ILogger<Deployments> logger)
         group.MapGet("/catalog",async(Schema s)=>{await s.Load();return s.Catalog();});
         group.MapGet("/config",async(Schema s)=>{await s.Load(overview:true);return s.Config??SchemaConfig.Empty;});
         group.MapGet("/fields/{cls}",async(string cls,Cmdb db)=>
-            (await db.Definitions("classes/"+Cmdb.Safe(cls)+"/attributes")).Where(a=>a.Yes("active")&&a.Yes("writable")&&a.S("type") is "boolean" or "text")
+            (await db.Definitions("classes/"+Cmdb.Safe(cls)+"/attributes")).Where(a=>a.Yes("active")&&a.Yes("writable"))
                 .Select(a=>new{name=a.S("name"),label=a.S("description"),type=a.S("type")}));
-        group.MapGet("/deployments",async(Schema s)=>(await History(s)).Take(50));
-        group.MapGet("/deployments/{id}",async(string id,Schema s)=>Find(id)??(await History(s)).FirstOrDefault(x=>x.Id==id)??throw new Fault(404,"Запуск не найден"));
+        group.MapGet("/deployments",(Cmdb db)=>db.StoreDb.DeploymentHistory(limit:50));
+        group.MapGet("/deployments/{id}",(string id,Cmdb db)=>db.StoreDb.DeploymentHistory(id).SingleOrDefault()
+            ??throw new Fault(404,"Запуск не найден"));
         group.MapPost("/preview",async(HttpContext ctx,AdminAuth auth,Schema s,Cmdb db,SchemaRequest request)=>{
             var owner=auth.Require(ctx,admin:true);
             await s.Load();
@@ -73,45 +60,39 @@ class Deployments(ILogger<Deployments> logger)
     }
     async Task<Progress> Apply(Schema schema,Cmdb db,string id,string actor,SchemaRequest request,SchemaPlan plan){
         var current=new Progress(id,actor,DateTimeOffset.UtcNow,"running",plan.Changes.Count(),"",[]);
-        Update(current);
+        var store=db.StoreDb;
+        store.SaveDeployment(current);
         logger.LogInformation("Deployment {Id} started: {Count} changes",id,current.Total);
         try{
-            foreach(var step in plan.Changes.Where(x=>x.Kind!="config")){
+            foreach(var step in plan.Changes.Where(x=>x.Kind is not ("config" or "profile"))){
                 current=current with{Current=step.Target};
-                Update(current);
+                store.SaveDeployment(current);
                 await schema.Execute(step,request.Config);
                 current=current with{Completed=[..current.Completed,step.Kind+": "+step.Target]};
-                Update(current);
+                store.SaveDeployment(current);
             }
-            // Re-read all definitions before publishing the single active configuration record.
+            // Re-read CMDB definitions before committing the configuration and audit together.
             current=current with{Current="Контрольная проверка"};
-            Update(current);
+            store.SaveDeployment(current);
             await schema.Load();
             var check=await schema.Build(request with{ReplaceComponents=false});
-            var incomplete=check.Steps.FirstOrDefault(x=>x.Kind!="config"&&x.State!="ready");
+            var incomplete=check.Steps.FirstOrDefault(x=>x.Kind is not ("config" or "profile")&&x.State is not ("ready" or "warning"));
             if(incomplete!=null||check.Revision!=plan.Revision)
                 throw new Fault(409,"Контрольная проверка не прошла: "+(incomplete?.Target??"конфигурация изменилась"));
             var activate=plan.Changes.SingleOrDefault(x=>x.Kind=="config");
-            if(activate!=null){
+            var done=current with{State="done",Current=""};
+            if(activate==null)store.SaveDeployment(done);
+            else{
                 current=current with{Current=activate.Target};
-                Update(current);
-                await schema.Execute(activate,request.Config);
-                var row=await db.Record("K2SchemaConfig","active");
-                if(row==null||!JsonNode.DeepEquals(Cmdb.Payload(row),JsonSerializer.SerializeToNode(request.Config,JsonSerializerOptions.Web)))
-                    throw new Fault(502,"Не подтверждена запись конфигурации");
-                current=current with{Completed=[..current.Completed,"config: active"]};
+                done=done with{Completed=[..current.Completed,..plan.Changes.Where(x=>x.Kind=="profile").Select(x=>"profile: "+x.Target),"config: active"]};
+                store.ActivateMapping(request.Config,plan.Revision,done,request.Fields);
             }
-            current=current with{State="done",Current=""};
+            current=done;
         }catch(Exception ex){
             current=current with{State="failed",Error=ex is Fault?ex.Message:"Ошибка применения схемы"};
             logger.LogWarning("Deployment {Id} failed at {Step}: {ErrorType}",id,current.Current,ex.GetType().Name);
+            store.SaveDeployment(current);
         }
-        try{await db.Store("K2SchemaDeployment",id,current);}
-        catch(Exception ex){
-            current=current with{Error=(current.Error+" Журнал CMDBuild недоступен, результат хранится в памяти.").Trim()};
-            logger.LogWarning("Deployment {Id} audit unavailable: {ErrorType}",id,ex.GetType().Name);
-        }
-        Update(current);
         logger.LogInformation("Deployment {Id} {State}: {Completed} operations",id,current.State,current.Completed.Length);
         return current;
     }

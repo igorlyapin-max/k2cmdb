@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { pathToFileURL } from 'node:url';
-import schema from '../src/K2/schema.json' with {type:'json'};
 export const model = {
   classes: [
     {
@@ -109,7 +108,6 @@ export const model = {
         timestampAttr('LastSeenAt', 'Дата последнего появления в HR-выгрузке'),
       ],
     },
-    ...schema.technical.filter(c=>c.name.startsWith('Hr')),
   ],
 };
 

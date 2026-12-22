@@ -1,18 +1,31 @@
-export async function transfer({ctx,api,el,btn,table,status,detail,classes}){
+import {jobViews} from './jobs.js'
+
+export async function transfer(ui){
+  const {ctx,api,el,btn,table,status,detail,classes}=ui
   document.body.className='bound comparing transfer'
+  detail.setAttribute('aria-label','Перепривязка ресурсов')
   document.getElementById('browse').hidden=true
   document.getElementById('type').hidden=true
   document.getElementById('heading').parentElement.hidden=true
   if(!ctx.id||ctx.className!==classes.Person||ctx.dirty)throw Error('Сначала сохраните карточку физлица')
   const from=String(ctx.id)
+  const jobs=jobViews(ui,detail,{from,back:load})
   const caption=p=>[p.name,'№ '+p.id,p.code].filter(Boolean).join(' · ')
   const cell=(name,note)=>{const d=el('div',name);d.append(el('small',note));return d}
   const columns=['Ресурс','Назначение','Тип','Состояние']
   const cells=r=>[cell(r.name||'№ '+r.cardId,r.className+' · № '+r.cardId),cell(r.label,r.domain),
     r.reference?'Reference':'Domain',el('span',r.blocked||'Доступно',{className:r.blocked?'warning':''})]
   async function load(){
+    const loading=el('div')
+    detail.replaceChildren(loading)
     status('Проверка связей…')
-    const data=await api('resources/list',{from})
+    let data
+    try{data=await api('resources/list',{from})}
+    catch(error){
+      loading.append(btn('Обновить список',load),btn('Мои задания',()=>jobs.list()))
+      status(error.message,true)
+      return
+    }
     const rows=data.rows
     const source=el('h2','Откуда: '+caption(data.from))
     const pick=el('div')
@@ -35,26 +48,21 @@ export async function transfer({ctx,api,el,btn,table,status,detail,classes}){
       checking=true
       let plan
       try{plan=await api('resources/preview',{from,to:target.id,selected:selection})}
-      catch(err){if(rev===revision)throw err;return}
+      catch(err){if(rev===revision&&grid.isConnected)throw err;return}
       finally{checking=false}
       if(rev!==revision||!grid.isConnected)return
       const back=btn('Назад',draw)
       const n=plan.rows.filter(r=>!r.blocked).length
-      const confirm=btn('Перепривязать ('+n+')',async button=>{
-        if(!window.confirm('Перенести назначения на карточку № '+plan.to.id+'? Изменения будут записаны сразу.'))return
+      const confirm=btn('Перепривязать ('+n+')',async()=>{
+        if(!window.confirm('Перенести назначения на карточку № '+plan.to.id+'? Робот выполнит перенос независимо от сохранения формы и закрытия окна.'))return
         back.disabled=true
-        status('Перенос ресурсов…')
+        status('Создание задания…')
         try{
-          const report=await api('resources/apply',{token:plan.token})
-          detail.replaceChildren(el('h2','Результат переноса'),el('small','Операция '+report.batch),
-            table(['Объект','Домен','Результат','Комментарий'],report.results.map(r=>[r.name,r.domain,r.status,r.message])),
-            btn('Обновить список',load))
-          const moved=report.results.filter(r=>r.status==='Перенесён').length
-          status('Перенесено: '+moved+' из '+report.results.length,moved!==report.results.length)
+          const {id}=await api('resources/apply',{token:plan.token})
+          await jobs.show(id)
         }catch(error){
-          button.remove()
-          back.replaceWith(btn('Обновить список',load))
-          throw error
+          actions.replaceChildren(btn('Проверить задания',()=>jobs.list()))
+          status(error.message+'. Перед повтором проверьте задания.',true)
         }
       },'primary')
       confirm.disabled=!plan.token
@@ -81,8 +89,14 @@ export async function transfer({ctx,api,el,btn,table,status,detail,classes}){
       matches.replaceChildren()
       if(!term)return
       timer=setTimeout(async()=>{
-        const targets=await api('resources/targets',{from,term})
-        if(rev!==seq)return
+        if(!form.isConnected)return
+        let targets
+        try{targets=await api('resources/targets',{from,term})}
+        catch(error){
+          if(rev===seq&&form.isConnected)status(error.message,true)
+          return
+        }
+        if(rev!==seq||!form.isConnected)return
         matches.replaceChildren(...targets.map(t=>btn(caption(t),()=>{
           recipient=t
           form.hidden=true
@@ -99,16 +113,16 @@ export async function transfer({ctx,api,el,btn,table,status,detail,classes}){
     input.oninput=search
     form.onsubmit=e=>{e.preventDefault();search()}
     pick.append(el('h3','Кому'),form,matches,to)
-    foot.append(count,next)
+    foot.append(count,next,btn('Мои задания',()=>jobs.list()))
     function draw(){
       detail.replaceChildren(source,pick,grid,foot)
       status('Назначения: '+rows.length)
       update()
     }
     if(!rows.length){
-      detail.replaceChildren(source,btn('Обновить список',load))
+      detail.replaceChildren(source,btn('Обновить список',load),btn('Мои задания',()=>jobs.list()))
       status('Нет ресурсов по настроенным классам и доменам')
     }else draw()
   }
-  await load()
+  await jobs.list(true)
 }

@@ -7,6 +7,9 @@ node_modules/
 *.local.json
 *.tmp
 src/K2/state/
+src/K2/data/
+*.db
+*.db-*
 .idea/
 .codex/
 .agents/

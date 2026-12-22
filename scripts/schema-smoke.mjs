@@ -1,21 +1,30 @@
 // Isolated REST fixture: no requests to a real CMDBuild or HR installation.
 import assert from 'node:assert/strict'
-import {spawn} from 'node:child_process'
+import {reviewScenarios,mergeRegressions} from './review-scenarios.mjs'
+import {spawn,spawnSync} from 'node:child_process'
 import {once} from 'node:events'
 import {createRequire} from 'node:module'
 import {randomBytes} from 'node:crypto'
-import {mkdtemp,readFile} from 'node:fs/promises'
+import {mkdtemp,readFile,rm} from 'node:fs/promises'
 import {createServer,request} from 'node:http'
 import {resolve} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {tmpdir} from 'node:os'
 import {setTimeout as delay} from 'node:timers/promises'
+const dotnet=process.env.DOTNET||'dotnet'
+const output=resolve('src/K2/bin/Debug/net10.0')
+const deps=JSON.parse(await readFile(resolve(output,'K2.deps.json'),'utf8'))
+assert(Object.keys(deps.libraries).some(k=>k.startsWith('Microsoft.Data.Sqlite.Core/')),
+  'K2.dll без SQLite. Перед smoke нужна актуальная сборка K2 и Mock.')
 const {chromium}=createRequire(import.meta.url)('playwright')
 const classes={},attributes={},cards={},domains={},components={'custompages':[],'components/widget':[]}
 const grants={admin_classes_modify:true,admin_domains_modify:true,admin_uicomponents_modify:true}
-let failAt='',writes=0,serverError,limited=false
+let failAt='',failAfterWrite='',writes=0,serverError,limited=false
 const relations=[]
+const allowedClasses=['Staff','K2Person','QAJob','QALegalEntity','QAManagerialUnit']
 function add(c){
   const name=c.name
+  assert(allowedClasses.includes(name),'Неожиданный класс CMDBuild: '+name)
   classes[name]={widgets:[],_can_read:true,_can_create:true,_can_update:true,...c}
   cards[name]=[]
   attributes[name]=[{name:'Description',active:true,writable:true,_can_read:true,_can_update:true,_can_create:true,type:'string'},
@@ -30,13 +39,40 @@ const fixture=createServer(async(req,res)=>{
     const path=new URL(req.url,'http://localhost').pathname.split('/rest/v3/')[1]
     if(path==='sessions/current')return send(limited?{role:'op',rolePrivileges:{}}:{role:'admins',rolePrivileges:grants})
     const [group,name,kind,id]=path.split('/')
+    if(group==='domains'&&kind==='attributes')return send(name==='QARole'?[{name:'Role',active:true,writable:true,_can_read:true}]:[])
+    if(group==='domains'&&kind==='relations'&&id){
+      const link=relations.find(l=>String(l._id)===id)
+      if(!link)return res.writeHead(404).end()
+      const tag='"'+link._beginDate+'"'
+      if(req.method==='GET'){if(!link.noTag)res.setHeader('ETag',tag);return send(link)}
+      if(req.headers['if-match']!==tag)return res.writeHead(412).end()
+      if(req.method==='DELETE'){
+        if(name==='QARole')Object.assign(relations.find(l=>l._id===8911),{Role:'changed',_beginDate:'external'})
+        relations.splice(relations.indexOf(link),1)
+        return res.writeHead(204).end()
+      }
+      let text=''
+      for await(const data of req)text+=data
+      Object.assign(link,JSON.parse(text),{_beginDate:String(++writes)})
+      if(path===failAfterWrite)return res.writeHead(503).end()
+      return send(link)
+    }
     const schema=kind!=='cards'&&kind!=='relations'
     if(req.method!=='GET'||group==='classes'&&!name)assert.equal(req.headers['cmdbuild-view'],schema?'admin':undefined,path)
     const collection=components[path]|| (group==='classes'?(kind==='attributes'?attributes[name]:kind==='cards'?cards[name]:name?classes[name]:Object.values(classes)):
       name?domains[name]:Object.values(domains))
     assert(collection,'Unexpected request '+path)
-    if(req.method==='GET'&&path.endsWith('/relations'))return send(relations.filter(l=>l._sourceType===name&&String(l._sourceId)===id))
-    if(req.method==='GET'&&kind==='cards'&&id)return send(collection.find(c=>String(c._id)===id))
+    if(req.method==='GET'&&path.endsWith('/relations'))return send(relations.flatMap(l=>{
+      if(l._sourceType===name&&String(l._sourceId)===id)return [{...l,_direction:'direct'}]
+      return l._destinationType===name&&String(l._destinationId)===id?[{...l,_direction:'inverse',_sourceId:l._destinationId,
+        _sourceType:name,_destinationType:l._sourceType,_destinationId:l._sourceId}]:[]
+    }))
+    if(kind==='cards'&&id){
+      const row=collection.find(c=>String(c._id)===id)
+      const tag='"'+row?._beginDate+'"'
+      if(req.method==='GET'){if(!row?.noTag)res.setHeader('ETag',tag);return send(row)}
+      if(req.headers['if-match']!==tag)return res.writeHead(412).end()
+    }
     const filter=new URL(req.url,'http://localhost').searchParams.get('filter')
     if(req.method==='GET'&&kind==='cards'&&filter){
       const keys=JSON.parse(filter).attribute.simple.value
@@ -65,17 +101,19 @@ const fixture=createServer(async(req,res)=>{
       return send(obj)
     }
     if(kind==='cards'){
-      const row=id?collection.find(c=>String(c._id)===id):{_id:collection.length+1}
+      const row=id?collection.find(c=>String(c._id)===id):{_id:collection.length+1,IsInactive:false,HrRobotExcluded:false,InactiveReason:null}
       if(!id)collection.push(row)
-      return send(Object.assign(row,obj,{_type:name,_beginDate:String(writes)}))
+      Object.assign(row,obj,{_type:name,_beginDate:String(writes)})
+      if('Owner' in obj)relations.find(l=>l._type==='QARef'&&l._sourceId===row._id)._destinationId=obj.Owner
+      if(path===failAfterWrite){res.writeHead(503);return res.end()}
+      return send(row)
     }
     assert.equal(req.method,'PUT')
     send(classes[name]=obj)
   }catch(err){serverError=err;res.writeHead(500).end()}
 })
-fixture.listen(0,'127.0.0.1')
-await once(fixture,'listening')
-const prefix='/cmdbuild/k2cmdb/',backend='http://127.0.0.1:5163'
+const prefix='/cmdbuild/k2cmdb/'
+let backend
 const proxy=createServer((req,res)=>{
   if(!req.url.startsWith(prefix))return res.writeHead(404).end()
   const upstream=request(backend+'/'+req.url.slice(prefix.length),{method:req.method,headers:req.headers},r=>{
@@ -85,55 +123,90 @@ const proxy=createServer((req,res)=>{
   upstream.on('error',()=>res.writeHead(502).end())
   req.pipe(upstream)
 })
-proxy.listen(0,'127.0.0.1')
-await once(proxy,'listening')
-const origin='http://127.0.0.1:'+proxy.address().port
 const dir=await mkdtemp(tmpdir()+'/k2-schema-')
-const hr='http://127.0.0.1:5164'
-const mock=spawn(process.env.DOTNET||'dotnet',['src/Mock/bin/Debug/net10.0/Mock.dll','--urls='+hr],{
-  env:{HOME:process.env.HOME,PATH:process.env.PATH,ASPNETCORE_ENVIRONMENT:'Development'},stdio:'inherit'})
-const service=spawn(process.env.DOTNET||'dotnet',['bin/Debug/net10.0/K2.dll'],{
-  cwd:resolve('src/K2'),env:{HOME:process.env.HOME,PATH:process.env.PATH,ASPNETCORE_ENVIRONMENT:'Development',ASPNETCORE_URLS:backend,
-    HR__Url:hr,HR__ExpectedCompanies:'1,2,3',HR__CacheMinutes:'0',AD__ManagerGids:'E1',Worker__TestDate:'2026-01-05',
-    CMDB__WorkerUser:'fixture',CMDB__WorkerPassword:'fixture',Access__Operators:'op',Access__Companies__op:'1',
-    Auth__StateDir:dir,PublicOrigin:origin,CMDB__Url:'http://127.0.0.1:'+fixture.address().port+'/cmdbuild'}})
-let logs=''
-service.stdout.on('data',d=>logs+=d)
-service.stderr.on('data',d=>logs+=d)
-let browser
-try{
-  for(let i=0;i<100;i++){
-    if(service.exitCode!==null)throw Error('Test service stopped')
-    if(await fetch(backend+'/health').then(r=>r.ok).catch(()=>false))break
+const dbPath=resolve(dir,'k2cmdb.db'),authDir=resolve(dir,'auth')
+const baseEnv={HOME:dir,PATH:process.env.PATH,ASPNETCORE_ENVIRONMENT:'Development',ASPNETCORE_URLS:'http://127.0.0.1:0'}
+const k2Env={...baseEnv,Storage__Path:dbPath,Auth__StateDir:authDir,Worker__Enabled:'false'}
+const children=[]
+let logs='',browser,db
+const one=(sql,...params)=>db.prepare(sql).get(...params)
+const all=(sql,...params)=>db.prepare(sql).all(...params)
+const setting=name=>JSON.parse(one('SELECT value FROM Settings WHERE name=?',name).value)
+async function startService(name,env){
+  const child=spawn(dotnet,['bin/Debug/net10.0/'+name+'.dll'],{cwd:resolve('src',name),env})
+  children.push(child)
+  await once(child,'spawn')
+  let startup=''
+  child.stdout.on('data',d=>{if(!backend)startup+=d;logs=(logs+d).slice(-4000)})
+  child.stderr.on('data',d=>logs=(logs+d).slice(-4000))
+  // Only contact a port announced by our own child, never a pre-existing listener.
+  for(let i=0;i<150;i++){
+    if(child.exitCode!==null||child.signalCode)throw Error(name+' stopped during startup')
+    const url=startup.match(/Now listening on: (http:\/\/127\.0\.0\.1:\d+)\b/)?.[1]
+    if(url&&await fetch(url+'/health').then(r=>r.ok).catch(()=>false))return url
     await delay(100)
   }
-  browser=await chromium.launch({headless:true,executablePath:process.env.CHROME})
+  throw Error(name+' did not start')
+}
+try{
+  const init=spawnSync(dotnet,[resolve(output,'K2.dll'),'--init-db'],{
+    cwd:dir,env:k2Env,encoding:'utf8',timeout:15000})
+  if(init.status!==0){
+    try{
+      db=new DatabaseSync(dbPath,{readOnly:true})
+      console.error('SQLite after --init-db:',one('PRAGMA journal_mode'),one('PRAGMA quick_check'),one('PRAGMA user_version'))
+    }catch(err){console.error('SQLite unavailable:',err.message)}
+    throw Error('--init-db failed: '+(init.stderr?.trim()||init.error?.message||init.status))
+  }
+  assert.equal(JSON.parse(init.stdout.trim().split('\n').at(-1)).status,'initialized')
+  db=new DatabaseSync(dbPath,{timeout:5000})
+  assert.equal(one('PRAGMA user_version').user_version,2)
+  assert.equal(one('PRAGMA journal_mode').journal_mode,'wal')
+  assert.equal(one('SELECT COUNT(*) AS n FROM EntityMappings').n,0)
+  assert.equal(setting('Enabled'),false)
+  assert.equal(setting('DryRun'),true)
+  console.log('OK: --init-db, clean SQLite, WAL and safe defaults')
+  fixture.listen(0,'127.0.0.1')
+  await once(fixture,'listening')
+  proxy.listen(0,'127.0.0.1')
+  await once(proxy,'listening')
+  const origin='http://127.0.0.1:'+proxy.address().port
+  const hr=await startService('Mock',baseEnv)
+  backend=await startService('K2',{...k2Env,HR__Url:hr,HR__ExpectedCompanies:'1,2,3',HR__CacheMinutes:'0',
+    AD__ManagerGids:'E1',Worker__TestDate:'2026-01-05',CMDB__WorkerUser:'fixture',CMDB__WorkerPassword:'fixture',CMDB__VerifiedIfMatch:'true',
+    Access__Operators:'op',Access__Companies__op:'1',PublicOrigin:origin,CMDB__Url:'http://127.0.0.1:'+fixture.address().port+'/cmdbuild'})
+  browser=await chromium.launch({headless:true,executablePath:process.env.CHROME||'/usr/bin/google-chrome'})
   const page=await browser.newPage()
   page.setDefaultTimeout(10000)
   const errors=[]
   page.on('pageerror',e=>errors.push(e.message))
   await page.context().addCookies([{name:'CMDBuild-Authorization',value:'fixture',url:origin}])
   await page.goto(origin+prefix+'?admin')
-  const call=async(path,body,expected=200)=>{
-    const [status,data]=await page.evaluate(async({path,body})=>{
-      const r=await fetch('api/v1/'+path,{method:body?'POST':'GET',headers:{'X-K2':'1','Content-Type':'application/json'},body:JSON.stringify(body)})
+  const call=async(path,body,expected=200,method=body?'POST':'GET')=>{
+    const [status,data]=await page.evaluate(async({path,body,method})=>{
+      const r=await fetch('api/v1/'+path,{method,headers:{'X-K2':'1','Content-Type':'application/json'},body:JSON.stringify(body)})
       return [r.status,await r.json()]
-    },{path,body})
+    },{path,body,method})
     assert.equal(status,expected,path+' '+data.title)
     return data
   }
-  const password=await readFile(dir+'/bootstrap-admin-password.txt','utf8'),next=randomBytes(24).toString('hex')
+  const password=await readFile(authDir+'/bootstrap-admin-password.txt','utf8'),next=randomBytes(24).toString('hex')
   await call('auth/login',{login:'admin',password})
   await call('auth/password',{password,newPassword:next})
   await call('auth/login',{login:'admin',password:next})
+  assert.equal((await call('schema/status')).installed,false)
   await page.reload()
   const button=name=>page.getByRole('button',{name,exact:true})
   const select=name=>page.getByRole('combobox',{name,exact:true})
+  for(const [mode,count] of [['all',8],['org',4],['minimal',1],['custom',1]]){
+    await select('Шаблон').selectOption(mode)
+    assert.equal(await page.locator('.entity input[placeholder="Поиск по имени или описанию"]').count(),count)
+  }
   await select('Физическое лицо').selectOption('create')
   await select('Сотрудник').selectOption('existing')
   const emp=page.locator('.entity').filter({hasText:'EmployeeGID'}).first()
   await emp.locator('input').first().fill('Staff')
-  await emp.locator('summary').click()
+  await emp.locator('summary').first().click()
   await emp.locator('details input').first().fill('Archived')
   await page.getByText('Домены связей',{exact:true}).click()
   await page.locator('details[open] select').selectOption('create')
@@ -141,14 +214,20 @@ try{
   await preview.click()
   await apply.waitFor()
   assert.equal(writes,0)
+  assert.equal(one('SELECT COUNT(*) AS n FROM MappingSchema').n,0)
   page.on('dialog',d=>d.accept())
   await apply.click()
   await page.getByText('Схема развёрнута',{exact:true}).waitFor()
   assert.equal(cards.Staff[0].Description,'Ручная карточка')
   assert.deepEqual(classes.Staff.widgets.map(w=>w._type),['Prior','K2Import'])
   assert.deepEqual(classes.K2Person.widgets.map(w=>w._type),['K2Import','K2ResourceTransfer'])
-  assert.equal(cards.HrSyncSettings[0].DryRun,true)
+  assert.deepEqual(Object.keys(classes).sort(),['K2Person','Staff'])
+  assert.deepEqual(attributes.K2Person.map(a=>a.name).sort(),
+    ['Description','HrExternalId','HrRobotExcluded','IdClass','InactiveReason','IsInactive'])
+  assert.deepEqual(Object.keys(domains),['K2EmployeeToPerson'])
   assert.equal(domains.K2EmployeeToPerson.destination,'K2Person')
+  assert.equal(one("SELECT Flag FROM EntityMappings WHERE EntityType='Employee'").Flag,'Archived')
+  assert.equal(one("SELECT DomainName FROM RelationMappings WHERE EntityType='Employee' AND TargetType='Person'").DomainName,'K2EmployeeToPerson')
   const config=await call('schema/config')
   assert.equal(config.entities.Employee.flag,'Archived')
   const q={config,createClasses:[],createDomains:[]}
@@ -166,25 +245,41 @@ try{
   attributes.Staff.push({name:'Required',mandatory:true,active:true,type:'string',writable:true,_can_update:true})
   await call('mapping/validate',profile,422)
   await call('mapping/validate',{...profile,rules:[...profile.rules,{source:'FullName',target:'Required'}]})
+  attributes.Staff.pop()
   assert.equal(writes,before)
   config.entities.Position={className:'QAJob',label:'Единица',flag:'IsInactive',reason:'InactiveReason',links:{}}
   q.createClasses.push('QAJob')
   const start=async()=>{const {id}=await call('schema/preview',q);assert(id);return {id}}
   const stale=await start()
-  cards.K2SchemaConfig[0]._beginDate='external'
+  const draft={...profile,rules:[{...profile.rules[0],transform:'trim'}]}
+  const published=await call('mapping/profiles/Employee',draft,200,'PUT')
+  assert.equal(published.version,1)
+  await call('mapping/profiles/Employee',draft,409,'PUT')
+  assert.deepEqual(all("SELECT Version,IsCurrent FROM MappingVersions WHERE EntityType='Employee' ORDER BY Version")
+    .map(r=>[r.Version,r.IsCurrent]),[[0,0],[1,1]])
+  assert.equal(one("SELECT Transform FROM AttributeMappings WHERE EntityType='Employee' AND Version=1").Transform,'trim')
   await call('schema/apply',stale,409)
-  failAt='HrEntityType'
+  assert.equal(writes,before)
+  failAt='HrRobotExcluded'
   const interrupted=await call('schema/apply',await start())
   assert.equal(interrupted.state,'failed')
   assert.equal((await call('schema/config')).entities.Position,undefined)
+  assert.equal(one("SELECT * FROM EntityMappings WHERE EntityType='Position'"),undefined)
+  assert.equal(one('SELECT State FROM SchemaDeployments WHERE Id=?',interrupted.id).State,'failed')
   failAt=''
   const ticket=await start()
   assert.equal((await call('schema/apply',ticket)).state,'done')
   await call('schema/apply',ticket,409)
-  assert.equal((await call('schema/deployments')).length,3)
-  assert.equal(domains.K2IdentityPerson.destination,'K2Person')
-  assert.equal(attributes.K2PersonIdentity.find(a=>a.name==='PersonCard').domain,'K2IdentityPerson')
-  attributes.Staff.pop()
+  const deployments=await call('schema/deployments')
+  assert.equal(deployments.length,3)
+  for(const run of deployments){
+    assert.equal(one('SELECT State FROM SchemaDeployments WHERE Id=?',run.id).State,run.state)
+    assert.deepEqual(all('SELECT Step FROM SchemaDeploymentSteps WHERE DeploymentId=? ORDER BY Ordinal',run.id).map(r=>r.Step),run.completed)
+  }
+  const mapping=await call('mapping/profiles')
+  assert.deepEqual(mapping.versions,[profile])
+  assert.deepEqual(mapping.profiles.Employee,published)
+  console.log('OK: SQL mappings, archived profile, stale plan, failed deployment and retry')
   const fixturePerson={_id:3,_type:'K2Person',_beginDate:'1',HrExternalId:null,HrRobotExcluded:true,Description:'Тестов0001 Иван Петрович'}
   cards.K2Person.push(fixturePerson)
   const match={id:'F1',cardId:'3',className:'K2Person'}
@@ -201,10 +296,9 @@ try{
   assert.equal(fixturePerson.HrExternalId,null)
   await consume(current,409)
   cards.K2Person.pop()
-  const bound=(n,key)=>({_id:n,_type:'K2Person',_beginDate:'1',Description:'Старая запись',HrExternalId:key,HrEntityType:'Person',HrMappingProfile:'Person',HrRobotExcluded:false,IsInactive:false,InactiveReason:null})
+  const bound=(n,key)=>({_id:n,_type:'K2Person',_beginDate:'1',Description:'Старая запись',HrExternalId:key,HrRobotExcluded:false,IsInactive:false,InactiveReason:null})
   cards.K2Person.push(bound(1,'F1'))
   const scenario=async Scenario=>{
-    assert.equal(mock.exitCode,null)
     const res=await fetch(hr+'/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Scenario,Day:4,Size:200})})
     assert.equal(res.status,200)
   }
@@ -216,29 +310,39 @@ try{
   const loaded=page.waitForResponse(r=>r.url().endsWith('/identity')&&r.status()===200)
   await button('Сохранить источники').click()
   await loaded
-  assert.equal(JSON.parse(cards.K2IdentityConfig[0].Payload)['1'],'SAP')
+  assert.equal(one("SELECT source FROM IdentitySources WHERE legal='1'").source,'SAP')
+  const alias=key=>one('SELECT * FROM IdentityAliases JOIN PersonIdentities USING(PrimaryGID) WHERE PersonGID=?',key)
+  const cases=()=>all('SELECT * FROM OffboardingCases ORDER BY rowid')
   assert.equal((await call('identity/migrate',{})).writes,1)
   assert.equal((await call('identity/migrate',{})).writes,0)
-  assert.equal(cards.K2PersonIdentity[0].MatchStatus,'Incomplete')
-  assert.equal((await call('sync/run',{})).warnings,1)
-  assert.equal(cards.K2Observation.length,0)
-  Object.assign(cards.HrSyncSettings[0],{Enabled:true,DryRun:false})
+  assert.equal(alias('F1').MatchStatus,'Incomplete')
+  const dry=await call('sync/run',{})
+  assert.equal(dry.warnings,1)
+  assert.equal(one('SELECT dry FROM SyncRuns WHERE runId=?',dry.runId).dry,1)
+  assert.equal(one('SELECT COUNT(*) AS n FROM EmploymentObservations').n,0)
+  assert.equal(one('SELECT COUNT(*) AS n FROM Checkpoints').n,0)
+  await call('sync/settings',{Enabled:true,DryRun:false},200,'PUT')
+  assert.equal(setting('Enabled'),true)
+  assert.equal(setting('DryRun'),false)
   await scenario('base')
   await call('sync/run',{})
-  assert.equal(cards.K2PersonIdentity[0].PhysicalGID,'PH1')
-  assert.equal(cards.K2Observation.length,1)
+  assert.equal(alias('F1').PhysicalGID,'PH1')
+  assert.equal(one("SELECT Employee FROM ObservedJobs WHERE owner='F1'").Employee,'E1')
+  assert(one("SELECT value FROM Checkpoints WHERE name='lastScan'").value)
   const tab=await call('catalog/search',{type:'Employee',term:'0000002'})
   assert.equal(tab.items[0].id,'E2')
   await scenario('dismiss')
   await call('sync/run',{})
   assert.equal(cards.K2Person[0].IsInactive,true)
-  assert.equal(cards.HrOffboardingCase[0].CaseStatus,'Waiting')
+  assert.equal(cases()[0].CaseStatus,'Waiting')
+  assert.equal(one('SELECT state FROM OperationBatches WHERE id=?',cases()[0].MarkId).state,'Completed')
   await scenario('rehire')
   await call('sync/run',{})
   assert.equal(cards.K2Person.length,1)
   assert.equal(cards.K2Person[0].IsInactive,false)
-  assert.equal(cards.HrOffboardingCase[0].CaseStatus,'Cancelled')
-  assert.equal(cards.K2PersonIdentity.length,2)
+  assert.equal(cases()[0].CaseStatus,'Cancelled')
+  assert.equal(alias('F203').PersonCard,'1')
+  assert.equal(one('SELECT COUNT(*) AS n FROM IdentityAliases').n,2)
   assert.equal((await call('catalog/search',{type:'Person',term:'F203'})).items[0].importStatus,'Imported')
   const previewReq={type:'Person',className:'K2Person',id:'F203'}
   assert((await call('import/preview',previewReq)).blocked)
@@ -260,7 +364,7 @@ try{
   await page.getByText('Конфликты: 0',{exact:false}).waitFor()
   assert.equal(cards.K2Person[1].HrRobotExcluded,true)
   assert.equal(cards.K2Person[1].HrExternalId,'F203')
-  assert.equal(cards.K2PersonIdentity.find(i=>i.PersonGID==='F203').MatchMethod,'Manual')
+  assert.equal(alias('F203').MatchMethod,'Manual')
   const proposal=async(personGID,primary)=>{
     const entries=(await call('identity')).entries
     const group=k=>entries.find(e=>e.key===k).group
@@ -280,10 +384,19 @@ try{
     const stats=await call('sync/run',{})
     assert.equal(state==='info-conflict'?stats.conflicts:stats.warnings,1,state)
   }
-  assert.equal(cards.K2PersonIdentity.length,3)
+  assert.equal(one('SELECT COUNT(*) AS n FROM IdentityAliases').n,3)
   const resetPeople=()=>{
-    for(const name of ['K2Person','K2Observation','K2IdentityMerge','K2PersonIdentity','HrOffboardingCase',
-      'HrObjectInvalidationLog','K2Conflict'])cards[name].length=0
+    db.exec(`BEGIN IMMEDIATE;
+      DELETE FROM IdentityMerges;
+      DELETE FROM SubstitutionCases;
+      DELETE FROM OffboardingCases;
+      DELETE FROM OperationBatches;
+      DELETE FROM IdentityAliases;
+      DELETE FROM PersonIdentities;
+      DELETE FROM EmploymentObservations;
+      DELETE FROM Conflicts;
+      COMMIT;`)
+    cards.K2Person.length=0
     cards.K2Person.push(bound(1,'F1'))
   }
   resetPeople()
@@ -299,52 +412,53 @@ try{
   await call('identity/confirm',staleGroup,409)
   assert.equal(writes,initialWrites)
   const mergeBoth=await proposal('F1','F32')
-  await call('identity/confirm',mergeBoth)
-  const observation=k=>JSON.parse(cards.K2Observation.find(c=>c.RecordKey===k).Payload)
-  assert.equal(observation('F1').absorbedBy,'F32')
-  assert.deepEqual(observation('F32').jobs.map(j=>j.person).sort(),['F1','F32'])
+  const merged=await call('identity/confirm',mergeBoth)
+  const observed=k=>all('SELECT Person FROM ObservedJobs WHERE owner=? ORDER BY Person',k).map(r=>r.Person)
+  assert.equal(one("SELECT AbsorbedBy FROM EmploymentObservations WHERE RecordKey='F1'").AbsorbedBy,'F32')
+  assert.deepEqual(observed('F1'),[])
+  assert.deepEqual(observed('F32'),['F1','F32'])
   await call('identity/confirm',mergeBoth,409)
   await call('sync/run',{})
-  assert.equal(cards.HrOffboardingCase.length,0)
+  assert.equal(cases().length,0)
   await scenario('dismiss')
   await call('sync/run',{})
   assert.equal(cards.K2Person[1].IsInactive,false)
-  assert.deepEqual(observation('F32').jobs.map(j=>j.person),['F32'])
-  assert.equal(cards.K2IdentityMerge.length,1)
-  assert.equal(JSON.parse(cards.K2IdentityMerge[0].Payload).state,'Done')
+  assert.deepEqual(observed('F32'),['F32'])
+  assert.equal(one('SELECT state FROM IdentityMerges JOIN OperationBatches USING(id) WHERE id=?',merged.operation).state,'Completed')
   resetPeople()
   await scenario('base')
   await call('sync/run',{})
   await scenario('dismiss')
   await call('sync/run',{})
-  const oldCase=cards.HrOffboardingCase[0]
-  oldCase.WaitUntil='2026-01-06'
+  const oldCase=cases()[0]
+  db.prepare('UPDATE OffboardingCases SET WaitUntil=? WHERE CaseId=?').run('2026-01-06',oldCase.CaseId)
   cards.K2Person.push(bound(2,'F999'))
   const mergeWaiting=await proposal('F1','F999')
   const noWrites=writes
   await call('identity/confirm',{...mergeWaiting,cancelWaiting:false},409)
+  const reason=cards.K2Person[0].InactiveReason
   cards.K2Person[0].InactiveReason+=' manual'
   await call('identity/confirm',mergeWaiting,409)
   assert.equal(writes,noWrites)
-  cards.K2Person[0].InactiveReason=cards.HrObjectInvalidationLog[0].AppendedReason
-  await call('identity/confirm',mergeWaiting)
-  assert.equal(oldCase.CaseStatus,'Cancelled')
+  cards.K2Person[0].InactiveReason=reason
+  const cancelled=await call('identity/confirm',mergeWaiting)
+  assert.equal(cases()[0].CaseStatus,'Cancelled')
   assert.equal(cards.K2Person[0].IsInactive,false)
-  assert.equal(cards.HrObjectInvalidationLog[0].Result,'Reversed')
-  assert.equal(cards.HrOffboardingCase.length,1)
+  assert.equal(cards.K2Person[0].InactiveReason,null)
+  assert.equal(one("SELECT state FROM OperationItems WHERE batch=? AND card='1'",cancelled.operation).state,'Completed')
+  assert.equal(cases().length,1)
   await call('sync/run',{})
-  assert.equal(cards.HrOffboardingCase[1].WaitUntil,'2026-03-06')
-  assert.equal(cards.HrOffboardingCase[1].CaseStatus,'Waiting')
-  assert.equal(cards.K2Person[1].IsInactive,true)
-  const interruptedCase=cards.HrOffboardingCase[1]
-  cards.HrRelationTransferLog.push({CaseId:interruptedCase.CaseId,Result:'Done'})
-  await scenario('base')
-  assert.equal((await call('sync/run',{})).conflicts,1)
+  const interruptedCase=cases()[1]
+  assert.equal(interruptedCase.WaitUntil,'2026-03-06')
   assert.equal(interruptedCase.CaseStatus,'Waiting')
   assert.equal(cards.K2Person[1].IsInactive,true)
-  assert.equal(cards.HrObjectInvalidationLog.at(-1).Result,'Done')
-  assert(cards.K2Conflict.some(c=>JSON.parse(c.Payload).code==='InterruptedOffboarding'))
-  cards.HrRelationTransferLog.pop()
+  // Once a transfer has started the case must not be cancelled automatically.
+  db.prepare("UPDATE OffboardingCases SET CaseStatus='Processing' WHERE CaseId=?").run(interruptedCase.CaseId)
+  await scenario('base')
+  assert.equal((await call('sync/run',{})).conflicts,1)
+  assert.equal(cases()[1].CaseStatus,'Processing')
+  assert.equal(cards.K2Person[1].IsInactive,true)
+  assert(one("SELECT 1 FROM Conflicts WHERE code='ReturnAfterDismissal' AND id='2'"))
   resetPeople()
   await scenario('base')
   await call('sync/run',{})
@@ -353,23 +467,47 @@ try{
   cards.K2Person.push(bound(2,'F32'))
   await call('identity/confirm',await proposal('F1','F32'))
   await call('sync/run',{})
-  assert.deepEqual(cards.HrOffboardingCase.map(c=>c.CaseStatus),['Cancelled'])
+  assert.deepEqual(cases().map(c=>c.CaseStatus),['Cancelled'])
   assert.equal(cards.K2Person[1].IsInactive,false)
   resetPeople()
   await scenario('base')
   await call('sync/run',{})
   cards.K2Person.push(bound(2,'F32'))
   const interruptedMerge=await proposal('F32','F1')
-  failAt='classes/K2PersonIdentity/cards/1'
-  await call('identity/confirm',interruptedMerge,503)
-  failAt=''
+  // The fixture commits the duplicate exclusion, but the response is lost.
+  failAfterWrite='classes/K2Person/cards/2'
+  await call('identity/confirm',interruptedMerge,409)
+  failAfterWrite=''
+  const retry=one('SELECT id,state FROM IdentityMerges JOIN OperationBatches USING(id)')
+  assert.equal(retry.state,'RetryPending')
+  assert.equal(cards.K2Person[1].HrRobotExcluded,true)
+  assert.equal(alias('F32'),undefined)
+  const afterFailure=writes
+  await call('jobs/'+retry.id+'/pause?admin=1',{})
   await scenario('dismiss')
   assert.equal((await call('sync/run',{})).conflicts,1)
-  assert.equal(cards.HrOffboardingCase.length,0)
+  assert.equal(cases().length,0)
   await call('identity/confirm',interruptedMerge,409)
-  assert.equal(cards.K2IdentityMerge.length,1)
-  assert.equal(JSON.parse(cards.K2IdentityMerge[0].Payload).state,'Pending')
-  console.log('OK: stale group, observation union, waiting restart, active alias, interrupted merge barrier')
+  assert.equal(one('SELECT COUNT(*) AS n FROM IdentityMerges').n,1)
+  await call('jobs/'+retry.id+'/resume?admin=1',{})
+  for(let i=0;i<100&&one('SELECT state FROM OperationBatches WHERE id=?',retry.id).state!=='Completed';i++)await delay(100)
+  assert.equal((await call('jobs/'+retry.id+'?admin=1')).state,'Completed')
+  assert.equal(alias('F32').PrimaryGID,'F1')
+  assert.equal(writes,afterFailure)
+  for(const [section,heading] of Object.entries({'Увольнения':'Кейсы увольнения','Замещения':'Замещения сотрудников',
+    'Конфликты':'Конфликты сверки','Состояние системы':'Состояние системы','Задания':'Задания робота'})){
+    await button(section).click()
+    await page.getByRole('heading',{name:heading,exact:true}).waitFor()
+  }
+  await page.locator('.records-grid tr').filter({hasText:retry.id}).getByRole('button',{name:'Открыть'}).click()
+  await page.locator('.job-view[data-state="Completed"]').waitFor()
+  await call('sync/settings',{Enabled:'false'},422,'PUT')
+  console.log('OK: admin navigation and completed job detail')
+  console.log('OK: stale group, observation union, waiting restart, active alias, merge barrier and recovery')
+  await reviewScenarios({cards,attributes,domains,relations,call,one,all,db,page,button,resetPeople,scenario,
+    bound,alias,cases,edge,add,allowedClasses,fail:path=>{failAfterWrite=path}})
+  resetPeople()
+  await scenario('base')
   for(const type of ['LegalEntity','ManagerialUnit']){
     const className='QA'+type
     config.entities[type]={className,label:type,flag:'IsInactive',reason:'InactiveReason',links:{}}
@@ -379,8 +517,9 @@ try{
     q.createDomains.push(domain)
   }
   assert.equal((await call('schema/apply',await start())).state,'done')
-  cards.QAJob.push({_id:10,HrExternalId:'P1',HrMappingProfile:'Position',HrEntityType:'Position'})
-  cards.QALegalEntity.push({_id:11,HrExternalId:'1',HrMappingProfile:'',HrEntityType:'LegalEntity'})
+  cards.QAJob.push({_id:10,_type:'QAJob',HrExternalId:'P1'})
+  cards.QALegalEntity.push({_id:11,_type:'QALegalEntity',HrExternalId:'1'})
+  relations.push({_type:'QAPositionToLegalEntity',_sourceType:'QAJob',_sourceId:10,_destinationId:12,_is_direct:true})
   const dep={type:'Position',cardId:'10',id:'P1'}
   const previewDeps=()=>call('import/dependencies/preview',dep)
   const applyDeps=(selected,status)=>call('import/dependencies/apply',{...dep,selected},status)
@@ -388,7 +527,7 @@ try{
   const preflight=writes
   assert.equal((await previewDeps()).find(r=>r.type==='LegalEntity').state,'Конфликт')
   await applyDeps([legal],409)
-  cards.QALegalEntity[0].HrMappingProfile='LegalEntity'
+  relations.pop()
   assert.equal((await previewDeps()).length,2)
   limited=true
   assert.deepEqual((await previewDeps()).map(r=>r.type),['LegalEntity'])
@@ -400,14 +539,145 @@ try{
   limited=false
   console.log('OK: binding conflict and restricted dependency preflight')
   console.log('OK: migration, missing info, attribution, dry run, rehire, cancellation, alias import, duplicate resolution, diagnostics')
+  const audit=await call('audit/schema',{})
+  assert(audit.steps.some(s=>s.state==='unused'))
+  resetPeople()
+  await scenario('base')
+  await call('sync/run',{})
+  await scenario('successor')
+  await call('sync/run',{})
+  assert.equal(cases()[0].CaseStatus,'Transferred')
+  cards.K2Person[0]._beginDate='manual'
+  cards.K2Person[0].Notes='Сохранить'
+  await scenario('rehire')
+  await call('sync/run',{})
+  assert.equal(cases()[0].CaseStatus,'Returned')
+  assert.equal(cards.K2Person[0].Notes,'Сохранить')
+  assert.equal(cards.K2Person[0].IsInactive,false)
+  assert.equal(one("SELECT Employee FROM ObservedJobs WHERE owner='F1'").Employee,'E234')
+  console.log('OK: previously transferred person can start new employment')
+  const extra={...q,fields:[{type:'Position',source:'LegalEntity',target:'CompanyCode',create:true}]}
+  const install=await call('schema/preview',extra)
+  assert(install.id,JSON.stringify(install.steps.filter(r=>r.state==='conflict')))
+  assert.equal((await call('schema/apply',{id:install.id})).state,'done')
+  assert.equal((await call('schema/preview',extra)).id,null)
+  assert((await call('mapping/profiles')).profiles.Position.rules.some(r=>r.target==='CompanyCode'))
+  const manual=id=>({...bound(id,null),_type:'K2Person',_can_update:true,Description:'Общее имя'})
+  cards.K2Person.push(manual(80),manual(81),manual(82))
+  cards.K2Person.at(-1).HrExternalId='F5'
+  const run=await call('audit/data',{},202)
+  for(let i=0;i<130&&one('SELECT state FROM AuditRuns WHERE id=?',run.id).state!=='Completed';i++)await delay(100)
+  const findings=await call('audit/findings?kind=Pair')
+  const pair=findings.items.find(x=>x.card==='81'&&x.other==='80')
+  assert(pair,JSON.stringify(findings))
+  await call('audit/dismiss',{id:pair.id,fingerprint:pair.fingerprint})
+  assert.equal((await call('audit/findings?state=rejected')).total,1)
+  await button('Аудит данных').click()
+  await page.locator('.audit-grid tr').filter({hasText:'Общее имя'}).first().waitFor()
+  await page.locator('.audit-grid button').filter({hasText:'Объединить'}).first().click()
+  await button('Подтвердить объединение').waitFor()
+  assert(await button('Подтвердить объединение').isEnabled())
+  const mergeInput={className:'K2Person',ids:['80','81','82'],primary:'80'}
+  const stalePreview=await call('merge/preview',mergeInput)
+  cards.K2Person.at(-1)._beginDate='modified'
+  await call('merge/apply',{token:stalePreview.token,confirm:true},409)
+  domains.QAOwner={name:'QAOwner',active:true,cardinality:'N:N',targetEditable:true,sourceEditable:true}
+  function edge(id,owner,other,inverse=false){
+    return {_id:id,_type:'QAOwner',_beginDate:'1',_can_update:true,_can_delete:true,
+      _sourceId:inverse?other:owner,_sourceType:inverse?'Staff':'K2Person',
+      _destinationId:inverse?owner:other,_destinationType:inverse?'K2Person':'Staff'}
+  }
+  relations.push(edge(601,81,1),edge(602,82,2,true),edge(603,82,1))
+  relations.at(-1)._can_delete=false
+  assert.equal((await call('merge/preview',mergeInput)).token,null)
+  relations.at(-1)._can_delete=true
+  domains.QARef={name:'QARef',active:true,cardinality:'N:1',sourceEditable:true}
+  attributes.Staff.push({name:'Owner',type:'reference',direction:'direct',domain:'QARef',active:true,writable:true,_can_read:true,_can_update:true})
+  cards.Staff.push({_id:100,_type:'Staff',_beginDate:'1',_can_update:true,Owner:82})
+  relations.push({...edge(604,82,100,true),_type:'QARef'})
+  const approved=await call('merge/preview',mergeInput)
+  assert(approved.token,JSON.stringify(approved.issues))
+  failAfterWrite='classes/K2Person/cards/82'
+  const mergeTask=await call('merge/apply',{token:approved.token,confirm:true},202)
+  for(let i=0;i<70&&one('SELECT state FROM OperationBatches WHERE id=?',mergeTask.id).state!=='RetryPending';i++)await delay(100)
+  failAfterWrite=''
+  assert.equal(cards.K2Person.find(c=>c._id===82).HrExternalId,null)
+  assert.equal((await call('catalog/search',{type:'Person',term:'F5'})).items.find(i=>i.id==='F5').importStatus,'Conflict')
+  const partialWrites=writes
+  await call('jobs/'+mergeTask.id+'/retry?admin=1',{})
+  for(let i=0;i<110&&one('SELECT state FROM OperationBatches WHERE id=?',mergeTask.id).state!=='Completed';i++)await delay(100)
+  const done=await call('jobs/'+mergeTask.id+'?admin=1')
+  assert.equal(done.state,'Completed',JSON.stringify(done))
+  assert.equal(writes,partialWrites+3)
+  assert.equal(cards.K2Person.find(c=>c._id===80).HrExternalId,'F5')
+  assert.deepEqual(relations.filter(l=>l._type==='QAOwner').map(l=>[l._sourceId,l._destinationId]),[[80,1],[2,80]])
+  assert.equal(cards.Staff.at(-1).Owner,80)
+  assert(cards.K2Person.slice(-2).every(c=>c.HrRobotExcluded&&c.IsInactive&&c.InactiveReason.includes('80')))
+  console.log('OK: audit, dismissal of a pair, 3-card merge, deduplication and both relation directions')
+  cards.K2Person.push(manual(83),{...manual(84),noTag:true})
+  const guarded=await call('merge/preview',{...mergeInput,ids:['83','84'],primary:'83'})
+  assert(guarded.warnings.length)
+  const manualJob=await call('merge/apply',{token:guarded.token,confirm:true},202)
+  const review='jobs/'+manualJob.id+'/reconcile?admin=1'
+  for(let i=0;i<70&&one('SELECT state FROM OperationBatches WHERE id=?',manualJob.id).state!=='RequiresReview';i++)await delay(100)
+  assert.equal((await call(review,{})).complete,false)
+  Object.assign(cards.K2Person.at(-1),guarded.steps.at(-1).patch,{_beginDate:'manual'})
+  const verify=await call(review,{})
+  assert.equal(verify.complete,true)
+  await call(review,{action:'continue',confirm:true,token:verify.token})
+  for(let i=0;i<70&&one('SELECT state FROM OperationBatches WHERE id=?',manualJob.id).state!=='Completed';i++)await delay(100)
+  assert.equal((await call('jobs/'+manualJob.id+'?admin=1')).state,'Completed')
+  console.log('OK: missing ETag stops writes, manual verification closes the plan')
+  db.exec(`WITH RECURSIVE counts(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM counts WHERE x<501)
+    INSERT INTO OperationBatches(id,kind,actor,people,fromId,toId,context,total,state,created,updated)
+    SELECT 'old-'||x,'Manual','operator','K2Person','1','2','{}',0,'Completed','2099','2099' FROM counts`)
+  assert.equal((await call('jobs?admin=1&start=501&limit=1')).length,1)
+  assert.equal((await call('jobs?admin=1&q='+manualJob.id))[0].id,manualJob.id)
+  const types=Object.keys((await call('schema/catalog')).types)
+  assert.equal(types.length,8)
+  for(const type of types.filter(t=>!config.entities[t])){
+    const className='K2Test'+type
+    allowedClasses.push(className)
+    config.entities[type]={className,label:type,flag:'IsInactive',reason:'InactiveReason',links:{},full:true}
+    q.createClasses.push(className)
+  }
+  const full=await call('schema/preview',q)
+  assert(full.id,JSON.stringify(full.steps.filter(s=>s.state==='conflict')))
+  assert.equal((await call('schema/apply',{id:full.id})).state,'done')
+  const batches=[]
+  for(const [n,type] of types.entries()){
+    const {className,flag,reason}=config.entities[type]
+    const ids=[String(501+n*2),String(502+n*2)]
+    for(const key of ids){
+      const card={...manual(Number(key)),_type:className,[flag]:false,[reason]:null}
+      for(const field of attributes[className])if(!(field.name in card))card[field.name]=null
+      cards[className].push(card)
+    }
+    const plan=await call('merge/preview',{className,ids,primary:ids[0]})
+    assert(plan.token,JSON.stringify([type,plan.issues]))
+    batches.push((await call('merge/apply',{token:plan.token,confirm:true},202)).id)
+  }
+  for(let i=0;i<150&&batches.some(id=>one('SELECT state FROM OperationBatches WHERE id=?',id).state!=='Completed');i++)await delay(100)
+  for(const id of batches)assert.equal((await call('jobs/'+id+'?admin=1')).state,'Completed',id)
+  console.log('OK: complete test profiles and consolidation in all eight classes')
+  await mergeRegressions({cards,domains,manual,edge,relations,call,one,page,button})
   assert.deepEqual(errors,[])
   assert(!serverError)
+  assert.deepEqual(Object.keys(classes).sort(),[...allowedClasses].sort())
+  assert.deepEqual(all('PRAGMA foreign_key_check'),[])
+  assert.equal(one('PRAGMA quick_check').quick_check,'ok')
   console.log('OK: clean deployment, widget ZIPs, existing class, mandatory field, domain, grants, stale plan, retry and journal')
 }catch(e){if(serverError)throw serverError;console.log(logs.slice(-900));throw e}
 finally{
   await browser?.close()
+  for(const child of children.reverse()){
+    if(!child.pid||child.exitCode!==null||child.signalCode)continue
+    const closed=once(child,'exit')
+    child.kill()
+    await closed
+  }
   fixture.close()
   proxy.close()
-  if(service.exitCode===null){const closed=once(service,'exit');service.kill();await closed}
-  if(mock.exitCode===null){const closed=once(mock,'exit');mock.kill();await closed}
+  db?.close()
+  await rm(dir,{recursive:true,force:true})
 }

@@ -4,7 +4,7 @@ var builder = Runtime.Start(args, 5101);
 builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.PropertyNamingPolicy = null);
 var app = builder.Build();
 Runtime.Setup(app);
-var scenarios = "base transfer rename move dismiss partial-dismiss retroactive cancel successor ambiguous shared withdraw partial error timeout alias rehire missing-id info-error info-partial info-conflict".Split();
+var scenarios = "base transfer rename move dismiss partial-dismiss retroactive cancel successor ambiguous shared withdraw partial error timeout alias rehire missing-id info-error info-partial info-conflict info-second-error corrected corrected-successor rename-person".Split();
 var state = new Snapshot("base",0,200);
 app.MapGet("/test", () => new {scenarios, state});
 app.MapPost("/test", (Snapshot next) => {
@@ -34,6 +34,8 @@ foreach(var route in new[]{"Orgstructure.Administrative","Positions","Positions.
         var s=state;
         if(route=="Positions.Hired" && s.Scenario=="error") throw new Fault(503,"Сбой кадрового источника");
         if(route=="Positions.Hired" && s.Scenario=="timeout") await Task.Delay(30000,token);
+        if(route=="Employee.Info"&&s.Scenario=="info-second-error"&&body["EmployeeGIDs"]!.AsArray().Count<200)
+            throw new Fault(503,"Сбой второго пакета");
         return Results.Json(s.Data(route,body));
     });
 app.Run();
@@ -53,7 +55,7 @@ record Snapshot(string Scenario,int Day=0,int Size=200)
     JsonObject Physical(int id){
         var p=Person(id);
         p.Remove("PersonGID");
-        if(Scenario!="missing-id")p["PhysicalGID"]=Environment.GetEnvironmentVariable("MOCK_PREFIX")+"PH"+(id==Size+3?1:id);
+        if(Scenario!="missing-id")p["PhysicalGID"]=Environment.GetEnvironmentVariable("MOCK_PREFIX")+"PH"+(id==Size+3||Scenario=="info-second-error"&&id==34?1:id);
         return p;
     }
     record Job(int E,int F,int P,bool Left=false,bool New=false)
@@ -65,12 +67,12 @@ record Snapshot(string Scenario,int Day=0,int Size=200)
     }
     IEnumerable<Job> Jobs()
     {
-        bool left=Scenario is "dismiss" or "successor" or "ambiguous" or "withdraw" or "retroactive" or "transfer" or "partial-dismiss" or "alias" or "rehire";
+        bool left=Scenario is "dismiss" or "successor" or "ambiguous" or "withdraw" or "retroactive" or "transfer" or "partial-dismiss" or "alias" or "rehire" or "corrected" or "corrected-successor";
         yield return new(1,1,1,left);
         if(Scenario is "alias" or "rehire")yield return new(Size+34,Size+3,Scenario=="alias"?2:1,false,true);
         if(Scenario=="transfer") yield return new(1,1,4,false,true);
         if(Scenario=="partial-dismiss") yield return new(Size+31,1,2);
-        if(Scenario is "successor" or "ambiguous") yield return new(Size+32,Size+1,1,false,true);
+        if(Scenario is "successor" or "ambiguous" or "corrected-successor") yield return new(Size+32,Size+1,1,false,true);
         if(Scenario is "ambiguous" or "shared") yield return new(Size+33,Size+2,1,false,true);
         for(int i=2;i<=Size;i++) yield return new(i,i,2+(i-2)%149);
         for(int i=2;i<=31;i++) yield return new(Size+i-1,i,i+1);
@@ -112,7 +114,7 @@ record Snapshot(string Scenario,int Day=0,int Size=200)
             if(route=="Employee.Statistics") return new {LegalEntity=le,Employees=active.Where(j=>j.Le==le).DistinctBy(j=>j.E)
                 .Select(j=>new {EmployeeGID=j.Id,ContinuousAbsenceInDays=j.E%10})};
             var hired=route=="Positions.Hired";
-            var date=Scenario=="retroactive"?"2025-10-01":"2026-01-01";
+            var date=Scenario=="retroactive"?"2025-10-01":Scenario is "corrected" or "corrected-successor"?"2026-01-03":"2026-01-01";
             var filtered=jobs.Where(j=>j.Le==le && j.Left!=hired && (hired ||
                 ((route!="Positions.Dismissed" || !active.Any(x=>x.E==j.E)) &&
                  (!body.Yes("ExcludeWithdrawnPositions") || Scenario!="withdraw") &&
@@ -125,6 +127,7 @@ record Snapshot(string Scenario,int Day=0,int Size=200)
                 } else info["Withdrawn"]=Scenario=="withdraw";
                 info["Employees"]=new JsonArray(g.Select(j=>{
                     var e=new JsonObject {["HireDate"]=j.Hire,["PersonInfo"]=System.Text.Json.JsonSerializer.SerializeToNode(Person(j.F))};
+                    if(Scenario=="rename-person"&&j.F==1)e["PersonInfo"]!["Last_name"]="Изменено";
                     if(hired) {
                         e["State"]="Working";e["MainWorkPlace"]=j.E==j.F && j.P<92;
                         e["EmploymentPercentage"]=j.E==j.F?100:50;e["OperationMode"]="Office";

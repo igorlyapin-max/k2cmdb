@@ -2,7 +2,23 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.RateLimiting;
 
-var b=Runtime.Start(args,5100);
+var init=args.Contains("--init-db");
+var b=Runtime.Start(args.Where(a=>a!="--init-db"&&a!="--test-schema").ToArray(),5100);
+using var storage=new Store(Store.Location(b.Configuration),init);
+if(init){
+    if(args.Contains("--test-schema")){
+        if(!b.Environment.IsDevelopment())throw new InvalidOperationException("Только тестовый стенд");
+        storage.SetConfig(TestConfig.Create());
+    }
+    Console.WriteLine(JsonSerializer.Serialize(new{status="initialized"}));
+    return;
+}
+b.Services.AddSingleton(storage);
+DataAudit.Init(storage);
+DataAudit.Register(b.Services);
+b.Services.AddScoped<Processing>();
+b.Services.AddScoped<CardMerge>();
+b.Services.AddHostedService<RecoveryWorker>();
 b.Services.AddSingleton<Source>();
 b.Services.AddScoped<Cmdb>();
 b.Services.AddScoped<Schema>();
@@ -37,8 +53,12 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.Services.GetRequiredService<AdminAuth>().Map(app);
 app.Services.GetRequiredService<Deployments>().Map(app);
-app.MapGet("/ready",async(Source s)=>{await s.Read();return new{status="ok"};});
-app.MapGet("/metrics",()=>Results.Text(Runtime.Metrics(),"text/plain"));
+Store.MapJobs(app);
+app.MapGet("/ready",async(Source s)=>{storage.Check();await s.Read();return new{status="ok"};});
+app.MapGet("/metrics",()=>{
+    var state=storage.Status();
+    return Results.Text(Runtime.Metrics()+$"k2_pending {state.S("pending")}\nk2_conflicts {state.S("conflicts")}\nk2_oldest_seconds {state.S("oldestSeconds")}\nk2_retries {storage.Query("SELECT coalesce(sum(tries),0) AS n FROM OperationBatches")[0].S("n")}\n","text/plain");
+});
 var api=app.MapGroup("/api/v1");
 api.AddEndpointFilter(async (inv,next)=>{
     var ctx=inv.HttpContext;
@@ -71,6 +91,7 @@ api.MapPost("/catalog/details",async(JsonObject q,Source src,Cmdb db)=>{
     return new{item,jobs,history,reports};
 });
 api.MapPost("/import/preview",(Imports imp,JsonObject q)=>imp.Preview(q));
+api.MapPost("/import/unbind/preview",(Imports imp,JsonObject q,WidgetTickets tickets)=>imp.Unbind(q,tickets));
 api.MapPost("/import/candidates",(Enrichment e,JsonObject q)=>e.Candidates(q));
 api.MapPost("/import/enrichment",(Enrichment e,JsonObject q)=>e.Preview(q));
 api.MapPost("/import/enrichment/consume",(Enrichment e,JsonObject q)=>e.Consume(q));
@@ -86,13 +107,19 @@ console.AddEndpointFilter(async (inv,next)=>{
     var auth=ctx.RequestServices.GetRequiredService<AdminAuth>();
     var mapping=ctx.Request.Path.StartsWithSegments("/api/v1/mapping");
     auth.Require(ctx,admin:!mapping,edit:mapping&&ctx.Request.Method!="GET");
-    await ctx.RequestServices.GetRequiredService<Cmdb>().LoginConsole(ctx);
+    if(!ctx.Request.Path.StartsWithSegments("/api/v1/audit/schema")&&!ctx.Request.Path.StartsWithSegments("/api/v1/merge")&&
+        !ctx.Request.Path.StartsWithSegments("/api/v1/sync")&&!ctx.Request.Path.StartsWithSegments("/api/v1/offboarding")&&
+        !ctx.Request.Path.StartsWithSegments("/api/v1/substitutions"))
+        await ctx.RequestServices.GetRequiredService<Cmdb>().LoginConsole(ctx);
     return await next(inv);
 });
 IdentityAdmin.Map(console);
+DataAudit.Map(console);
+CardMerge.Map(console);
+console.MapPost("/audit/schema",Schema.Audit);
 console.MapGet("/mapping/profiles",async(Cmdb db,Profiles p)=>{
     db.RequireAdmin();
-    return new{types=await p.Types(),profiles=await p.All(),versions=(await db.Cards("K2ProfileVersion")).Select(Cmdb.Payload),
+    return new{types=await p.Types(),profiles=await p.All(),versions=storage.MappingVersions(),
         entities=(await p.Config()).Entities,Manifest.Current.Bindings,Manifest.Current.Keys,
         Profile.Modes,Profile.Transforms};
 });
@@ -112,25 +139,59 @@ console.MapPost("/mapping/preview",async(JsonObject q,Cmdb db,Profiles p,Imports
     return (await imp.Preview(q,draft)).Fields;
 });
 console.MapPut("/mapping/profiles/{id}",(string id,Profile draft,Profiles p)=>p.Publish(id,draft));
-console.MapGet("/sync/status",async(Cmdb db)=>{
-    db.RequireAdmin();
-    return new{settings=await db.Settings(),runs=(await db.Cards("K2SyncRun")).TakeLast(25).Select(Cmdb.Payload),
-        conflicts=(await db.Cards("K2Conflict")).TakeLast(50).Select(Cmdb.Payload),
-        cases=(await db.Cards("HrOffboardingCase")).Where(x=>x.S("CaseId").StartsWith("K2-"))};
+console.MapGet("/sync/status",()=>new{settings=storage.Settings(),storage=storage.Status(),
+    runs=storage.Query("SELECT * FROM SyncRuns ORDER BY time DESC LIMIT 25").Reverse(),
+    conflicts=storage.Query("SELECT * FROM Conflicts ORDER BY time DESC LIMIT 50"),cases=storage.Cases()});
+console.MapGet("/offboarding",()=>storage.Cases());
+console.MapPost("/offboarding/{id}/resolve",OffboardingAdmin.Resolve);
+console.MapGet("/substitutions",()=>storage.Subs());
+console.MapPost("/substitutions",async(JsonObject q,Cmdb db,Profiles profiles,Source source)=>{
+    if(!await Robot.Gate.WaitAsync(0))throw new Fault(409,"Идёт обработка");
+    try{
+        var a=q.S("OriginalPersonGID");var b=q.S("SubstitutePersonGID");
+        var pos=q.S("PositionGID");
+        if(a==""||b==""||pos==""||!DateOnly.TryParseExact(q.S("SubstitutionStartDate"),"yyyy-MM-dd",out var start)||
+            !DateOnly.TryParseExact(q.S("SubstitutionEndDate"),"yyyy-MM-dd",out var end)||end<start||end<Robot.Today(app.Configuration))
+            throw new Fault(422,"Проверьте участников и сроки");
+        await db.Login();
+        var hr=await source.Read(true);
+        var ids=await Identities.Load(db,hr,(await profiles.For("Person")).ClassName);
+        var original=ids.Group(a);var target=ids.Group(b);
+        if(original.Card==null||target.Card==null||original==target||original.Card.Yes("HrRobotExcluded")||target.Card.Yes("HrRobotExcluded")||
+            !hr.Active.Concat(hr.Dismissed).Any(j=>original.Keys.Contains(j.Person)&&j.Position==pos)||
+            !hr.Active.Any(j=>target.Keys.Contains(j.Person))||
+            storage.Subs().Any(x=>original.Keys.Contains(x.S("OriginalPersonGID"))&&x.S("CaseStatus") is not ("Closed" or "Cancelled")))
+            throw new Fault(409,"Проверьте привязки, должность и активные замещения");
+        var id="K2-"+Guid.NewGuid().ToString("N");
+        storage.Exec("INSERT INTO SubstitutionCases VALUES($0,$1,$2,$3,$4,$5,$6,'Pending',NULL,$7,$7)",
+            id,a,b,pos,q.S("SubstitutionStartDate"),q.S("SubstitutionEndDate"),q.S("Reason"),Store.Now);
+        return new{id};
+    }finally{Robot.Gate.Release();}
 });
-console.MapPut("/sync/settings",async(JsonObject q,Cmdb db)=>{
-    db.RequireAdmin();
-    var settings=await db.Settings();
+console.MapPost("/substitutions/{id}/cancel",(string id)=>{
+    if(!Robot.Gate.Wait(0))throw new Fault(409,"Идёт обработка");
+    try{
+        if(storage.Exec("""
+            UPDATE SubstitutionCases SET CaseStatus=CASE WHEN CaseStatus='Pending' THEN 'Cancelled' ELSE 'Active' END,
+            SubstitutionEndDate=$1,_beginDate=$2 WHERE CaseId=$0 AND CaseStatus IN ('Pending','Active')
+            """,id,Robot.Today(app.Configuration).AddDays(-1).ToString("yyyy-MM-dd"),Store.Now)!=1)throw new Fault(409,"Замещение изменилось");
+        return new{id};
+    }finally{Robot.Gate.Release();}
+});
+console.MapPut("/sync/settings",(JsonObject q)=>{
     var allowed=new[]{"ReplacementWaitDays","Enabled","DryRun","InvalidationClassFilter","TransferDomainFilter","InvalidationDomainFilter",
         "InactiveFlagFieldName","InactiveReasonFieldName","InactiveReasonSeparator","EmailEnrichmentEnabled"};
-    if(q.Count==0||q.Any(k=>!allowed.Contains(k.Key))||
+    if(q.Count==0||q.Any(k=>!allowed.Contains(k.Key)||k.Value==null||k.Key switch{
+        "Enabled" or "DryRun" or "EmailEnrichmentEnabled"=>k.Value.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False),
+        "ReplacementWaitDays"=>k.Value.GetValueKind()!=JsonValueKind.Number,
+        _=>k.Value.GetValueKind()!=JsonValueKind.String})||
        q.ContainsKey("ReplacementWaitDays")&&(!int.TryParse(q.S("ReplacementWaitDays"),out int days)||days is <1 or >3650))
         throw new Fault(422,"Проверьте настройки и срок ожидания");
-    return await db.Save("HrSyncSettings",q,settings.S("_id"));
+    if(!Robot.Gate.Wait(0))throw new Fault(409,"Идёт обработка");
+    try{storage.Configure(q);return storage.Settings();}
+    finally{Robot.Gate.Release();}
 });
-console.MapPost("/sync/run",async(Cmdb db,Robot robot)=>{
-    db.RequireAdmin();return await robot.Run();
-});
+console.MapPost("/sync/run",(Robot robot)=>robot.Run());
 app.Run();
 
 class Scheduler(IServiceScopeFactory scopes,IConfiguration config,ILogger<Scheduler> log):BackgroundService
@@ -144,5 +205,14 @@ class Scheduler(IServiceScopeFactory scopes,IConfiguration config,ILogger<Schedu
                 await scope.ServiceProvider.GetRequiredService<Robot>().Run();
             }catch(Exception ex){log.LogError("Sync failed {ErrorType}",ex.GetType().Name);}
         }
+    }
+}
+
+static class TestConfig
+{
+    public static SchemaConfig Create(){
+        var entities=Spec.All.ToDictionary(p=>p.Key,p=>new EntitySetup("K2Test"+p.Key,"Тест Кадры: "+p.Value.Label,
+            "IsInactive","InactiveReason",p.Value.Links.Keys.ToDictionary(k=>k,k=>"K2"+p.Key+"To"+k),true));
+        return new(Manifest.Current.Version,entities,[]);
     }
 }

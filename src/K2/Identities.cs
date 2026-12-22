@@ -11,8 +11,6 @@ record IdentityGroup(string[] Keys,JsonObject[] Cards,bool Conflict,bool Incompl
 // Per request: the HR snapshot is shared, CMDB visibility and manual decisions are not.
 class Identities
 {
-    public const string Class="K2PersonIdentity";
-    public const string Config="K2IdentityConfig";
     public readonly Dictionary<string,string> Sources;
     public readonly Dictionary<string,JsonObject> Rows;
     public readonly Dictionary<string,Evidence> Evidence=[];
@@ -24,12 +22,10 @@ class Identities
     readonly Snapshot hr;
     public IdentityGroup Group(string key)=>Groups.GetValueOrDefault(key)??new([key],[],false,true);
     public static async Task<Identities> Load(Cmdb db,Snapshot hr,string cls,JsonObject[]? people=null){
-        var config=await db.Record(Config,"sources");
-        var map=config==null?new():Cmdb.Payload(config).Deserialize<Dictionary<string,string>>()!;
+        var map=db.StoreDb.Sources();
         if(map.Values.Any(v=>v is not ("SAP" or "1C")))throw new Fault(422,"Неизвестный кадровый источник");
         var cards=people??await db.Cards(cls);
-        var pending=await IdentityMerge.Pending(db,cards);
-        return new(hr,cards,await db.Cards(Class),map,pending);
+        return new(hr,cards,db.StoreDb.Aliases(),map,db.StoreDb.PendingKeys());
     }
 
     public Identities(Snapshot snapshot,JsonObject[] people,JsonObject[] rows,Dictionary<string,string> sources,HashSet<string>? pending=null){
@@ -40,7 +36,7 @@ class Identities
         Jobs=hr.Active.Concat(hr.Dismissed).Concat(hr.Previous).Distinct().GroupBy(j=>j.Person).ToDictionary(g=>g.Key,g=>g.ToArray());
         var direct=people.Where(c=>c.S("HrExternalId")!="").ToLookup(c=>c.S("HrExternalId"));
         var byId=people.ToDictionary(c=>c.S("_id"));
-        var keys=Jobs.Keys.Concat(direct.Select(g=>g.Key)).Concat(Rows.Keys).Distinct().ToArray();
+        var keys=Jobs.Keys.Concat(direct.Select(g=>g.Key)).Concat(Rows.Keys).Concat(Pending).Distinct().ToArray();
         var edges=keys.ToDictionary(k=>k,_=>new HashSet<string>());
         void Join(string a,string b){edges[a].Add(b);edges[b].Add(a);}
         var physicalKeys=new Dictionary<(string,string),string>();
@@ -100,7 +96,7 @@ class Identities
             while(queue.TryDequeue(out var next))
                 foreach(var other in edges[next])if(members.Add(other))queue.Enqueue(other);
             var cards=members.Where(k=>!overridden.Contains(k)).SelectMany(k=>direct[k]).ToArray();
-            var conflict=cards.Length>1||members.Overlaps(Invalid)||cards.Any(c=>c.S("HrEntityType")!="Person"||c.S("HrMappingProfile")!="Person");
+            var conflict=cards.Length>1||members.Overlaps(Invalid);
             var group=new IdentityGroup(members.Order(StringComparer.Ordinal).ToArray(),cards,conflict,members.Overlaps(Missing));
             foreach(var k in members)Groups[k]=group;
         }
@@ -113,8 +109,8 @@ class Identities
             if(hr.Items.TryGetValue(("Person",k),out var item)&&visible(item))return item;
         return null;
     }
-    public async Task<int> Persist(Cmdb db,IdentityGroup group,JsonObject card,bool manual=false){
-        var count=0;
+    public List<JsonObject> Changes(IdentityGroup group,JsonObject card,bool manual=false){
+        List<JsonObject> changes=[];
         foreach(var k in group.Keys){
             var row=Rows.GetValueOrDefault(k);
             var fact=Evidence[k];
@@ -132,24 +128,35 @@ class Identities
             if(row!=null&&fields.All(x=>x.Key=="ConfirmedAt"
                 ?DateTimeOffset.TryParse(row.S(x.Key),out var old)&&old.UtcDateTime.Date==DateTime.UtcNow.Date
                 :row.S(x.Key)==fields.S(x.Key)))continue;
-            Rows[k]=await db.Save(Class,fields,row.S("_id"));
-            count++;
+            foreach(var field in new[]{"ConfirmedAt","PhysicalGID","LegalEntity","HrSource"})
+                if(!fields.ContainsKey(field))fields[field]=row.S(field);
+            changes.Add(fields);
         }
-        return count;
+        return changes;
     }
-    public async Task<int> Migrate(Cmdb db,string? only=null,bool directOnly=false){
-        int writes=0;
+    public int Persist(Cmdb db,IdentityGroup group,JsonObject card,bool manual=false)=>
+        Save(db,Changes(group,card,manual));
+    int Save(Cmdb db,List<JsonObject> changes){
+        if(changes.Count>0)db.StoreDb.Write(c=>{
+            foreach(var row in changes)Store.SaveAlias(c,row);
+            return 0;
+        });
+        foreach(var row in changes)Rows[row.S("PersonGID")]=row;
+        return changes.Count;
+    }
+    public int Migrate(Cmdb db,string? only=null,bool directOnly=false){
+        List<JsonObject> changes=[];
         foreach(var card in People){
             var k=card.S("HrExternalId");
-            if(k==""||only!=null&&only!=k||card.Yes("HrRobotExcluded")||card.S("HrEntityType")!="Person"||card.S("HrMappingProfile")!="Person")continue;
+            if(k==""||only!=null&&only!=k||card.Yes("HrRobotExcluded"))continue;
             var g=Group(k);
             if(g.Keys.Any(Pending.Contains))continue;
             if(g.Conflict||directOnly){
                 if(Rows.TryGetValue(k,out var row)&&row.S("PersonCard")!=card.S("_id")&&row.S("PrimaryGID")!=k)continue;
                 g=g with{Keys=[k]};
             }
-            writes+=await Persist(db,g,card);
+            changes.AddRange(Changes(g,card));
         }
-        return writes;
+        return Save(db,changes);
     }
 }

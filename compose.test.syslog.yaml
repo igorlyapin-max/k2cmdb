@@ -1,0 +1,10 @@
+x-logging: &logging
+  driver: syslog
+  options:
+    syslog-address: ${K2_TEST_SYSLOG_ADDRESS:?Set K2_TEST_SYSLOG_ADDRESS}
+    tag: "k2cmdb-test/{{.Name}}"
+services:
+  k2-test:
+    logging: *logging
+  mock:
+    logging: *logging

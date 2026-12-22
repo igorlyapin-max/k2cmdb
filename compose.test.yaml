@@ -1,0 +1,42 @@
+# Standalone development project. Do not merge with compose.yaml or load .auth.env.
+name: k2cmdb-test
+x-runtime: &runtime
+  ASPNETCORE_ENVIRONMENT: Development
+  # false: normal operation; true: Basic metadata or Verbose details for 15 minutes.
+  DebugLogging__Enabled: ${K2_TEST_DEBUG_ENABLED:-false}
+  DebugLogging__Level: ${K2_TEST_DEBUG_LEVEL:-Basic}
+services:
+  k2-test:
+    build: .
+    depends_on: [mock]
+    environment:
+      <<: *runtime
+      CMDB__Url: ${K2_TEST_CMDB_URL:?Set an isolated test CMDBuild URL}
+      PublicOrigin: ${K2_TEST_PUBLIC_ORIGIN:?Set the test UI origin}
+      HR__Url: http://mock:8080
+      HR__ExpectedCompanies: "1,2,3"
+      HR__CacheMinutes: "0"
+      Auth__StateDir: /app/state
+      Storage__Path: /app/data/k2cmdb.db
+      # No scheduled runs. Manual jobs require separate test credentials.
+      Worker__Enabled: "false"
+      Worker__BusinessClasses: K2TestBusinessObject
+      Worker__ResponsibilityDomains: K2Responsible,K2TestOwner
+      CMDB__WorkerUser: ${K2_TEST_WORKER_USER:-}
+      CMDB__WorkerPassword: ${K2_TEST_WORKER_PASSWORD:-}
+    ports: ["127.0.0.1:5110:8080"]
+    networks: [test]
+    volumes: ["test-auth-state:/app/state", "test-processing-data:/app/data"]
+  mock:
+    build:
+      context: .
+      args: { PROJECT: Mock }
+    environment:
+      <<: *runtime
+    ports: ["127.0.0.1:5111:8080"]
+    networks: [test]
+networks:
+  test:
+volumes:
+  test-auth-state:
+  test-processing-data:
